@@ -143,6 +143,9 @@ Item {
     Text {
         anchors.centerIn: parent
         text: powerMenu.settings.icon
+        scale: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 1
+            : powerHit.pressed ? 0.92 : powerHit.containsMouse ? 1.06 : 1
+        Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
         color: powerMenu.settings.textColor
         font.family: powerMenu.settings.iconFont.family
         font.weight: powerMenu.settings.iconFont.weight
@@ -151,6 +154,8 @@ Item {
     }
 
     MouseArea {
+        id: powerHit
+        hoverEnabled: true
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         onClicked: powerMenu.open()

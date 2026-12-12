@@ -10,6 +10,7 @@ import Yasb.Themes
 
 Item {
     id: systray
+    readonly property bool motion: Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
 
     component Settings: QtObject {
         required property Theme theme
@@ -297,6 +298,7 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: button.hoverRadius
+            Behavior on color { enabled: systray.motion; ColorAnimation { duration: 85 } }
             color: {
                 if (button.dragOver)
                     return Qt.alpha(systray.settings.popupTextColor, 0.16)
@@ -312,6 +314,8 @@ Item {
             height: systray.settings.iconSize
             sourceSize: Qt.size(width, height)
             source: button.source
+            scale: !systray.motion || systray.dragging ? 1 : tap.pressed ? 0.92 : hover.hovered ? 1.06 : 1
+            Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
             smooth: true
         }
 
@@ -542,12 +546,18 @@ Item {
                 Rectangle {
                     anchors.fill: parent
                     radius: 9
+                    Behavior on color { enabled: systray.motion; ColorAnimation { duration: 85 } }
                     color: moreHover.hovered || moreToggle.activeFocus ? Qt.rgba(1, 1, 1, 0.14) : "transparent"
                 }
 
                 Text {
                     anchors.centerIn: parent
                     text: "\ue712"
+                    rotation: popup.moreExpanded ? 90 : 0
+                    Behavior on rotation {
+                        enabled: systray.motion && popup.visible
+                        NumberAnimation { duration: 128; easing.type: Easing.OutCubic }
+                    }
                     font: systray.settings.font
                     color: systray.settings.popupTextColor
                 }
@@ -650,6 +660,11 @@ Item {
 
                 TrayGrid {
                     id: more
+                    opacity: popup.showMore ? 1 : 0
+                    Behavior on opacity {
+                        enabled: systray.motion && popup.showMore
+                        NumberAnimation { duration: 115; easing.type: Easing.OutCubic }
+                    }
 
                     visible: popup.showMore
                     icons: tray.moreIcons

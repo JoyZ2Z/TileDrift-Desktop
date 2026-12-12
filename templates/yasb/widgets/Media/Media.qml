@@ -195,6 +195,8 @@ Item {
 
     MouseArea {
         anchors.fill: parent
+        id: mediaHit
+        hoverEnabled: true
         enabled: media.shown
         cursorShape: Qt.PointingHandCursor
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
@@ -224,6 +226,16 @@ Item {
 
         Item {
             id: cover
+            readonly property bool motion: Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
+            property real reveal: 1
+            opacity: 0.65 + 0.35 * reveal
+            scale: !motion ? 1 : mediaHit.pressed ? 0.94 : (mediaHit.containsMouse ? 1.04 : 1) - 0.08 * (1 - reveal)
+            Behavior on scale { enabled: cover.reveal === 1; NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
+            NumberAnimation {
+                id: showCover
+                target: cover; property: "reveal"; from: 0; to: 1
+                duration: 130; easing.type: Easing.OutCubic
+            }
             y: Math.round((parent.height - height) / 2)
             width: media.settings.thumbnailSize
             height: media.settings.thumbnailSize
@@ -238,6 +250,7 @@ Item {
 
             Image {
                 id: thumbnail
+                onStatusChanged: if (status === Image.Ready && cover.motion) showCover.restart()
                 anchors.fill: parent
                 source: player.thumbnail
                 sourceSize: Qt.size(media.settings.thumbnailSize * 2, media.settings.thumbnailSize * 2)

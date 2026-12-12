@@ -366,6 +366,10 @@ Item {
     property var order: []
     // Animations wait for the first buttons, so the bar does not animate every window at start
     property bool ready: false
+    // Cosmetic motion is separate from native size/leave animations. Never keep
+    // closed HWNDs around or delay a workspace snapshot for an animation.
+    readonly property bool motion: !vertical && !settings.animation
+        && Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
     readonly property string mimeType: "application/x-yasb-taskbar-button"
     // The button being dragged to a new place, by key; the buttons follow the pointer until it is dropped
     property string draggedKey: ""
@@ -459,6 +463,22 @@ Item {
         return keys
     }
 
+    // Capture the visible origins only for a permutation of the same slots.
+    // A new drag target can arrive before the last move has finished.
+    function placeKeys(keys, reset) {
+        const same = !reset && keys.length === placed.length
+        if (same && keys.every((key, i) => placed[i] === key))
+            return
+        const previous = offsets
+        const slide = motion && same && keys.every(key => key in previous)
+        placed = keys
+        for (let i = 0; i < delegates.count; ++i) {
+            const item = delegates.itemAt(i)
+            if (item)
+                item.relocate(slide ? previous[item.key] - offsets[item.key] : 0, !slide)
+        }
+    }
+
     function sync() {
         if (draggedKey !== "")
             return
@@ -467,6 +487,7 @@ Item {
         const liveSet = new Set(live)
         const now = Date.now()
         const switchedWorkspace = presentedWorkspace !== renderedWorkspace
+        const known = ready && renderedWorkspace !== "" && presentedWorkspace !== ""
         renderedWorkspace = presentedWorkspace
         const stillLeaving = {}
         for (const key of Object.keys(leaving)) {
@@ -510,7 +531,21 @@ Item {
             placeLeaving(key)
         }
         syncModel(buttonModel, keys)
-        placed = keys
+        placeKeys(keys, switchedWorkspace)
+        if (switchedWorkspace) {
+            // Present just the new snapshot. Never cross-fade a stale workspace.
+            arrive.stop()
+            strip.opacity = 1
+            if (known && motion && keys.length)
+                arrive.start()
+        } else if (known && motion && !arrive.running && live.length === current.length + 1) {
+            const old = new Set(current)
+            for (let i = 0; i < delegates.count; ++i) {
+                const item = delegates.itemAt(i)
+                if (item && !old.has(item.key) && buttons[i]?.key === item.key && windowGroup(buttons[i]) === 0)
+                    item.launch()
+            }
+        }
         const soonest = Math.min(...Object.values(stillLeaving))
         if (Number.isFinite(soonest)) {
             leaveTimer.interval = Math.max(1, soonest - now)
@@ -543,7 +578,7 @@ Item {
         const to = modelIndex(buttonModel, over, 0)
         if (over !== "" && from !== -1 && to !== -1 && to !== from) {
             buttonModel.move(from, to, 1)
-            placed = modelKeys(buttonModel)
+            placeKeys(modelKeys(buttonModel), false)
         }
     }
 
@@ -1027,6 +1062,11 @@ Item {
         id: strip
 
         objectName: "buttons"
+        NumberAnimation {
+            id: arrive
+            target: strip; property: "opacity"; from: 0.78; to: 1
+            duration: 110; easing.type: Easing.OutCubic
+        }
         // The buttons shown, without those shrinking away
         readonly property int count: taskbar.buttons.length
 
@@ -1088,6 +1128,7 @@ Item {
         }
 
         Repeater {
+            id: delegates
             model: buttonModel
 
             component AppButton: Item {
@@ -1168,9 +1209,37 @@ Item {
                 // Where it starts along the bar and how long it is there, animated; x, y, width and height follow
                 // them on either kind of bar. It grows and shrinks as a whole when its title opens or shuts, in step
                 // with the buttons after it
+                property real displacement: 0
+                function relocate(delta, reset) {
+                    if (!reset && !delta)
+                        return
+                    const offset = reset ? 0 : displacement + delta
+                    settle.stop()
+                    displacement = offset
+                    if (Math.abs(offset) > 0.01)
+                        settle.start()
+                    else
+                        displacement = 0
+                    if (reset && bounce.running) {
+                        bounce.stop()
+                        lift.y = 0
+                    }
+                }
+                function launch() { bounce.restart() }
+                NumberAnimation {
+                    id: settle
+                    target: button; property: "displacement"; to: 0
+                    duration: taskbar.draggedKey === "" ? 120 : 95
+                    easing.type: Easing.OutCubic
+                }
+                SequentialAnimation {
+                    id: bounce
+                    NumberAnimation { target: lift; property: "y"; to: -2.6; duration: 85; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: lift; property: "y"; to: 0; duration: 110; easing.type: Easing.InOutQuad }
+                }
                 property real along: taskbar.offsets[key] ?? 0
                 property real size: length
-                x: taskbar.vertical ? 0 : along
+                x: taskbar.vertical ? 0 : along + displacement
                 y: taskbar.vertical ? along : 0
                 width: taskbar.vertical ? strip.width : size
                 height: taskbar.vertical ? size : strip.height
@@ -1271,6 +1340,14 @@ Item {
                 // The icon keeps its place at the button's start, and the title beside it shows as the button grows
                 Image {
                     id: appIcon
+                    transform: Translate { id: lift }
+                    scale: !taskbar.motion || taskbar.draggedKey !== "" ? 1
+                        : tap.pressed ? 0.92 : hover.hovered ? 1.06 : 1
+                    Behavior on scale { enabled: button.placedOnce; NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
+                    Behavior on opacity {
+                        enabled: taskbar.motion && button.placedOnce && !arrive.running
+                        NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+                    }
                     x: taskbar.vertical ? (parent.width - width) / 2 : taskbar.settings.buttonPadding
                     y: (parent.height - height) / 2
                     source: button.icon
@@ -1282,6 +1359,7 @@ Item {
 
                 Rectangle {
                     objectName: "floatingBadge"
+                    transform: Translate { y: lift.y }
                     visible: button.floating
                     anchors.right: appIcon.right
                     anchors.bottom: appIcon.bottom
