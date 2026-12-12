@@ -152,6 +152,40 @@ Item {
         popup.y = Math.round(py)
     }
 
+    // Windows can deliver a single touchpad swipe as many small wheel
+    // updates, including inertia. Latch until the stream goes quiet.
+    property double lastSessionWheel: 0
+    property real sessionDistance: 0
+    property bool sessionLatched: false
+    property bool lastWasNotch: false
+
+    function scrollSession(event) {
+        const angle = event.angleDelta.y || event.angleDelta.x
+        const pixels = event.pixelDelta.y || event.pixelDelta.x
+        if (!angle && !pixels)
+            return
+
+        const now = Date.now()
+        const gap = now - lastSessionWheel
+        const notch = !pixels && Math.abs(angle) === 120
+        // Keep separate mechanical clicks responsive, even on the same source.
+        if (gap < 0 || gap >= 190 || (notch && lastWasNotch && gap >= 85)) {
+            sessionLatched = false
+            sessionDistance = 0
+        }
+        lastSessionWheel = now
+        lastWasNotch = notch
+        if (sessionLatched)
+            return
+
+        // One deliberate movement, ignoring small reversals and trackpad noise.
+        sessionDistance += pixels ? pixels * 3 : angle
+        if (Math.abs(sessionDistance) >= 72) {
+            sessionLatched = true
+            player.switchSession(sessionDistance > 0 ? -1 : 1)
+        }
+    }
+
     function togglePopup() {
         if (popup.visible)
             popup.close()
@@ -210,11 +244,7 @@ Item {
             else
                 player.openApp()
         }
-        onWheel: wheel => {
-            const delta = wheel.angleDelta.y || wheel.angleDelta.x
-            if (delta !== 0)
-                player.switchSession(delta > 0 ? -1 : 1)
-        }
+        onWheel: wheel => media.scrollSession(wheel)
     }
 
     Row {
@@ -393,11 +423,7 @@ Item {
             transformOrigin: media.edge === "bottom" ? Item.Bottom : Item.Top
 
             WheelHandler {
-                onWheel: event => {
-                    const delta = event.angleDelta.y || event.angleDelta.x
-                    if (delta !== 0)
-                        player.switchSession(delta > 0 ? -1 : 1)
-                }
+                onWheel: event => media.scrollSession(event)
             }
 
             Timer {
