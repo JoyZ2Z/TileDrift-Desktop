@@ -488,6 +488,7 @@ Item {
         const now = Date.now()
         const switchedWorkspace = presentedWorkspace !== renderedWorkspace
         const known = ready && renderedWorkspace !== "" && presentedWorkspace !== ""
+        const oldWidth = aperture.width
         renderedWorkspace = presentedWorkspace
         const stillLeaving = {}
         for (const key of Object.keys(leaving)) {
@@ -535,7 +536,10 @@ Item {
         if (switchedWorkspace) {
             // Present just the new snapshot. Never cross-fade a stale workspace.
             arrive.stop()
-            strip.opacity = 1
+            previewGuard.stop()
+            strip.departure = 0
+            aperture.originWidth = oldWidth
+            aperture.progress = 1
             if (known && motion && keys.length)
                 arrive.start()
         } else if (known && motion && !arrive.running && live.length === current.length + 1) {
@@ -648,10 +652,10 @@ Item {
     readonly property bool shown: !settings.hideWhenEmpty || buttons.length > 0
 
     Rectangle {
-        anchors.top: strip.top
-        anchors.bottom: strip.bottom
-        x: strip.x
-        width: strip.width
+        anchors.top: aperture.top
+        anchors.bottom: aperture.bottom
+        x: aperture.x
+        width: aperture.width
         anchors.topMargin: 3
         anchors.bottomMargin: 3
         radius: 9
@@ -1011,7 +1015,7 @@ Item {
         // The button a file is held over, by key
         property string fileOver: ""
 
-        anchors.fill: strip
+        anchors.fill: parent
         onEntered: drag => {
             const key = drag.formats.includes(taskbar.mimeType) ? drag.getDataAsString(taskbar.mimeType) : ""
             if (key !== "" && !(key in taskbar.buttonsByKey))
@@ -1057,16 +1061,57 @@ Item {
         }
     }
 
+    // Animate only the painted surface. The centered slot and drop coordinates
+    // always use the final layout, without retaining an old delegate or image.
+    Item {
+        id: aperture
+        objectName: "workspaceAperture"
+        property real progress: 1
+        property real originWidth: 0
+        readonly property real targetWidth: taskbar.vertical ? taskbar.width : taskbar.shownExtent
+        width: targetWidth + (originWidth - targetWidth) * (1 - progress) * (1 - progress)
+        height: taskbar.vertical ? taskbar.shownExtent : taskbar.height
+        x: (targetWidth - width) / 2
+        clip: width < targetWidth
+        NumberAnimation {
+            id: arrive
+            target: aperture; property: "progress"; from: 0; to: 1
+            duration: 135; easing.type: Easing.OutQuad
+        }
+    }
+
+    // The workspace pill and the outgoing icons share the same submitted frame.
+    // A reversed gesture retraces the same curve, including at the wraparound.
+    Connections {
+        target: taskbar.Window.window
+        ignoreUnknownSignals: true
+        function onWorkspacePan(route: int, value: int) {
+            if (!taskbar.motion || taskbar.draggedKey !== ""
+                || taskbar.renderedWorkspace !== workspaceModel.monitorIndex + ":" + (route >> 1))
+                return
+            previewGuard.stop()
+            strip.departure = value === 10002 ? 0 : Math.min(1, value / 10000)
+            if (value === 10001)
+                previewGuard.start()
+        }
+    }
+    Timer {
+        id: previewGuard
+        interval: 500
+        onTriggered: strip.departure = 0
+    }
+
     // The buttons, each placed along the bar from the lengths of those before it
     Item {
         id: strip
 
         objectName: "buttons"
-        NumberAnimation {
-            id: arrive
-            target: strip; property: "opacity"; from: 0.78; to: 1
-            duration: 110; easing.type: Easing.OutCubic
-        }
+        parent: aperture
+        x: -aperture.x
+        property real departure: 0
+        readonly property real reveal: aperture.progress * (1 - departure)
+        opacity: 0.61 + 0.39 * reveal
+        scale: 1 - (1 - reveal) * Math.min(0.035, 8 / Math.max(1, width))
         // The buttons shown, without those shrinking away
         readonly property int count: taskbar.buttons.length
 

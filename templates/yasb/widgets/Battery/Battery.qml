@@ -4,6 +4,7 @@ import QtQuick.Controls
 import Yasb
 import Yasb.Bar
 import Yasb.Themes
+import "../../shared/monitors"
 
 Item {
     id: battery
@@ -133,7 +134,13 @@ Item {
     implicitWidth: shown ? row.implicitWidth : 0
     implicitHeight: shown ? row.implicitHeight : 0
     visible: shown
-    Accessible.role: Accessible.StaticText
+    activeFocusOnTab: monitor.available
+    Accessible.role: Accessible.Button
+    Accessible.onPressAction: popup.toggle()
+    Keys.onReturnPressed: popup.toggle()
+    Keys.onSpacePressed: popup.toggle()
+    Component.onDestruction: popup.hide()
+
     Accessible.name: monitor.available ? `Battery ${info.percent}%${info.charging ? ", charging" : pluggedIn ? ", plugged in" : ""}`
         : "Battery info not available"
 
@@ -215,6 +222,39 @@ Item {
     MouseArea {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
-        acceptedButtons: Qt.NoButton
+        enabled: monitor.available
+        acceptedButtons: Qt.LeftButton
+        onClicked: popup.toggle()
+    }
+
+    function metric(value: var, digits: int, unit: string): string {
+        return value == null || !Number.isFinite(value) ? "N/A" : value.toFixed(digits) + unit
+    }
+
+    CosmicMonitor {
+        id: popup
+        anchor: battery
+        theme: battery.theme
+        statRows: 3
+        // Match the graph panels: one additional row replaces the plot.
+        height: 333
+        title: "Battery"
+        accent: battery.statusColor
+        batteryMode: true
+        percent: visible ? battery.info.percent : 0
+        detail: battery.info.charging && battery.info.rate !== 0 ? "Charging"
+            : battery.pluggedIn ? "Plugged in" : "On battery"
+        stats: visible ? [
+            ["Power", battery.format("{power}")],
+            battery.timeRemaining() === "N/A" && battery.info.fullCapacity >= 1000
+                ? ["Full capacity", battery.metric(battery.info.fullCapacity / 1000, 1, " Wh")]
+                : ["Time remaining", battery.timeRemaining()],
+            ["Battery health", battery.metric(battery.info.health, 1, "%")],
+            ["Cycle count", battery.metric(battery.info.cycleCount, 0, "")],
+            ["Voltage", battery.metric(battery.info.voltage, 2, " V")],
+            battery.info.temperature == null && battery.info.designedCapacity >= 1000
+                ? ["Design capacity", battery.metric(battery.info.designedCapacity / 1000, 1, " Wh")]
+                : ["Temperature", battery.metric(battery.info.temperature, 1, " °C")]
+        ] : []
     }
 }
