@@ -1,5 +1,7 @@
 # Komorebi + YASB · Windows 11 滚动桌面
 
+**简体中文** · [English](README.en.md)
+
 [![点击观看 60 秒实机演示。三指横滑浏览六列窗口，顶栏高亮标出当前两列。](docs/media/scrolling.webp)](https://cdn.jsdelivr.net/gh/JoyZ2Z/komorebi-yasb-desktop@main/docs/media/showcase-v3.mp4)
 
 **[▶ 观看 60 秒实机演示](https://cdn.jsdelivr.net/gh/JoyZ2Z/komorebi-yasb-desktop@main/docs/media/showcase-v3.mp4)** · [下载 MP4 · 9.2 MB](https://github.com/JoyZ2Z/komorebi-yasb-desktop/raw/refs/heads/main/docs/media/showcase-v3.mp4) · [中文字幕](docs/media/showcase-v3.zh-CN.srt)
@@ -8,18 +10,7 @@
 
 [快速安装](#快速安装) · [常用操作](#常用操作) · [自定义设置](#自定义设置) · [检查与恢复](#检查与恢复) · [完整指南](docs/guide.md)
 
-## 视频导览
-
-| 时间 | 画面 | 操作 |
-| --- | --- | --- |
-| 00:01 | Scrolling | 在六列之间来回滑动。顶栏的长框跟随当前可见的两列。 |
-| 00:12 | 窗口管理 | 从顶栏启动终端，拖宽、最小化、还原，再关闭。 |
-| 00:20 | 同列分屏 | 上下换位、拆回独立列，再用四指交换左右两列。 |
-| 00:31 | BSP、VST、RVS | 放大单窗、恢复分区，比较主窗口在左和在右的布局。 |
-| 00:39 | Scratchpad | 在一个工作区收起清单，换到另一个工作区再召回。 |
-| 00:46 | 全屏与顶栏 | 全屏时下滑预览、反向退回或切走，最后查看处理器、内存和电池。 |
-
-演示使用了四种布局。全新安装时，工作区 I 默认使用 Scrolling，只有一列时占满可用宽度，有两列后默认并排。其余工作区默认使用 Vertical Stack。可在 [布局模板](templates/komorebi/komorebi.json) 中分别设置。
+全新安装时，工作区 I 默认使用 Scrolling，只有一列时占满可用宽度，有两列后默认并排。其余工作区默认使用 Vertical Stack。可在 [布局模板](templates/komorebi/komorebi.json) 中分别设置。
 
 ## 快速安装
 
@@ -61,7 +52,7 @@ cd komorebi-yasb-desktop
 
 **顶栏从左到右**依次显示平铺窗口、普通浮窗和 Scratchpad。最小化的图标会变暗，点击即可恢复。Alt+Tab 选中屏外窗口时，视口会滑到对应位置。选中其他工作区的窗口时，会切到它所在的工作区。
 
-**普通浮窗**留在原工作区。**Scratchpad** 可以跨工作区召回。按 Win+1 加入并收起，短按左 Win 召回或隐藏，用 Win+· 轮换，按 Win+2 移出。微信和 LX Music 默认在启动时自动加入。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
+**普通浮窗**留在原工作区。**Scratchpad** 可以跨工作区召回。按 Win+1 加入，按 Win+2 移出。短按左 Win 收起或召回，按 Win+· 轮换。微信和 LX Music 默认在启动时自动加入。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
 
 ## 自定义设置
 
