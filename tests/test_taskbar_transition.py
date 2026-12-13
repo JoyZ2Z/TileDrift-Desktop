@@ -10,6 +10,7 @@ app=QGuiApplication([])
 e=QQmlEngine()
 source = Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).resolve().parents[1]/"templates/yasb/widgets/Taskbar/Taskbar.qml"
 s=source.read_text(encoding="utf8")
+assert "FloatBadge" not in s and "floatingBadge" not in s
 def part(a,b):
  i=s.index(a)
  return s[i:s.index(b,i)]
@@ -95,7 +96,6 @@ Item {
     '''+part('    onAvailableButtonsChanged:', '    onButtonsChanged:')+'''
     '''+part('    property var placement:', '    // The widget\'s own length')+'''
     '''+part('    function placeKeys(', '    function sync()')+'''
-    '''+part('    component FloatBadge:', '    component PadFrame:')+'''
     // Use real destination delegates without fetching external icons.
     property color padColor:"cyan"
     '''+part('    component PadFrame:', '    Process { id: padAction')+'''

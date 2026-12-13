@@ -188,18 +188,6 @@ Item {
         return !parked && hwnd && hwnd === activeHwnd ? 1 : 0
     }
     readonly property var focusedHwnd: foreground.window?.hwnd ?? 0
-    component FloatBadge: Rectangle {
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.rightMargin: -2
-        anchors.bottomMargin: -2
-        width: 8
-        height: 7
-        radius: 1
-        color: "#111213"
-        border.width: 1
-        border.color: taskbar.settings.textColor
-    }
     component PadFrame: Rectangle {
         required property real leftEdge
         required property real rightEdge
@@ -1440,7 +1428,6 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 opacity: (modelData.minimized ? 0.55 : modelData.pad ? 0.68 : 1)
                     * taskbar.sectionOpacity(section, slotX, landing.cell)
-                FloatBadge { visible: modelData.floating === true }
             }
         }
     }
@@ -1820,14 +1807,6 @@ Item {
                     width: taskbar.settings.iconSize
                     height: taskbar.settings.iconSize
                     sourceSize: Qt.size(taskbar.settings.iconSize, taskbar.settings.iconSize)
-                }
-
-                FloatBadge {
-                    objectName: "floatingBadge"
-                    transform: Translate { y: iconMotion.y }
-                    visible: button.floating && !button.inPad
-                    anchors.right: appIcon.right
-                    anchors.bottom: appIcon.bottom
                 }
 
                 Label {
