@@ -7,7 +7,7 @@
 
 use crate::DATA_DIR;
 use crate::WindowsApi;
-use crate::com::SetCloak;
+use crate::com::try_set_cloak;
 
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -66,12 +66,15 @@ pub fn uncloak_left_behind() {
         WindowsApi::is_window(hwnd) && WindowsApi::is_window_cloaked(hwnd).unwrap_or_default()
     });
 
+    let mut pending = Vec::new();
     for hwnd in left_behind {
         tracing::info!("uncloaking {hwnd}, which a previous run left cloaked");
-        SetCloak(HWND(hwnd as *mut core::ffi::c_void), 1, 0);
+        if !try_set_cloak(HWND(hwnd as *mut core::ffi::c_void), 1, 0) {
+            pending.push(hwnd);
+        }
     }
 
-    let _ = std::fs::remove_file(path);
+    record(&pending);
 }
 
 #[cfg(test)]

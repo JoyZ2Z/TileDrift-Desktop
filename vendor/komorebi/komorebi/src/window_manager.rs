@@ -108,6 +108,8 @@ pub struct WindowManager {
     pub(crate) workspace_pan: Option<crate::workspace_pan::WorkspacePan>,
     pub(crate) workspace_pan_token: u64,
     pub(crate) switcher_active: bool,
+    pub(crate) float_layer: crate::windows_api::float_layer::FloatLayer,
+    pub(crate) scratchpad: crate::scratchpad::Scratchpad,
 }
 
 impl AsRef<Self> for WindowManager {
@@ -192,19 +194,22 @@ impl WindowManager {
             workspace_pan: None,
             workspace_pan_token: 0,
             switcher_active: false,
+            scratchpad: Default::default(),
+            float_layer: Default::default(),
         })
     }
 
     #[tracing::instrument(skip(self))]
     pub fn init(&mut self) -> eyre::Result<()> {
         tracing::info!("initialising");
+        crate::windows_api::float_layer::recover();
         crate::cloaked::uncloak_left_behind();
         WindowsApi::load_monitor_information(self)?;
         WindowsApi::load_workspace_information(&mut self.monitors)
     }
 
     #[tracing::instrument(skip(self, state))]
-    pub fn apply_state(&mut self, state: State, at_startup: bool) {
+    pub fn apply_state(&mut self, mut state: State, at_startup: bool) {
         let mut can_apply = true;
 
         let state_monitors_len = state.monitors.elements().len();
@@ -255,6 +260,9 @@ impl WindowManager {
         }
 
         if can_apply {
+            if at_startup {
+                state.recover_minimized();
+            }
             tracing::info!(
                 "applying state from {}",
                 temp_dir().join("komorebi.state.json").to_string_lossy()
@@ -275,10 +283,12 @@ impl WindowManager {
                             .flat_map(|container| container.windows())
                             .filter(|window| {
                                 !state.monitors.elements().iter().any(|saved_monitor| {
-                                    saved_monitor
-                                        .workspaces()
-                                        .iter()
-                                        .any(|workspace| workspace.contains_window(window.hwnd))
+                                    saved_monitor.workspaces().iter().any(|workspace| {
+                                        workspace.contains_window(window.hwnd)
+                                            || workspace
+                                                .minimized_origins
+                                                .contains_key(&window.hwnd)
+                                    })
                                 })
                             })
                             .copied()
@@ -1487,7 +1497,7 @@ impl WindowManager {
 
         crate::remember_window_mode::flush();
         self.abort_pan_for_workspace_switch();
-        let state = &State::from(&*self);
+        let state = &State::for_restart(self);
         std::fs::write(
             temp_dir().join("komorebi.state.json"),
             serde_json::to_string_pretty(&state)?,
@@ -1517,8 +1527,22 @@ impl WindowManager {
 
     #[tracing::instrument(skip(self))]
     pub fn restore_all_windows(&mut self, ignore_restore: bool) -> eyre::Result<()> {
-        self.cancel_workspace_pan()?;
+        let cancelled = self.cancel_workspace_pan();
+        self.float_layer.clear();
+        cancelled?;
         tracing::info!("restoring all hidden windows");
+        self.scratchpad.restore_on_exit();
+
+        // Restore shell visibility before any cosmetic cleanup can fail. Include
+        // floats, maximized windows and monocle stacks on non-current workspaces.
+        if !ignore_restore {
+            let hidden = crate::HIDDEN_HWNDS.lock().clone();
+            for hwnd in hidden {
+                if self.known_hwnds.contains_key(&hwnd) && WindowsApi::is_window(hwnd) {
+                    Window::from(hwnd).restore_real(false);
+                }
+            }
+        }
 
         let no_titlebar = NO_TITLEBAR.lock();
         let regex_identifiers = REGEX_IDENTIFIERS.lock();
@@ -1555,10 +1579,6 @@ impl WindowManager {
 
                         if matches!(border_implementation, BorderImplementation::Windows) {
                             window.remove_accent()?;
-                        }
-
-                        if !ignore_restore {
-                            window.restore();
                         }
                     }
                 }
@@ -1874,6 +1894,18 @@ impl WindowManager {
 
         tracing::info!("moving container");
 
+        if !self.scratchpad.is_empty() && self.focused_workspace_idx()? != idx {
+            // A global item has no destination desk. Do not move the tile underneath it.
+            if WindowsApi::foreground_window().is_ok_and(|h| self.scratchpad.contains(h)) {
+                if follow {
+                    return self.focus_workspace(idx);
+                }
+                return Ok(());
+            }
+            if follow {
+                self.park_scratchpad(false)?;
+            }
+        }
         let mouse_follows_focus = self.mouse_follows_focus;
         let monitor = self
             .focused_monitor_mut()
@@ -3128,6 +3160,10 @@ impl WindowManager {
             self.float_window()?;
         }
 
+        if is_floating_window && !force_float && self.scratchpad.contains(hwnd) {
+            self.scratchpad.forget(hwnd);
+            self.forget_minimized_window(hwnd);
+        }
         self.update_focused_workspace(is_floating_window, true)
     }
 
@@ -3227,6 +3263,7 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn monocle_on(&mut self) -> eyre::Result<()> {
         tracing::info!("enabling monocle");
+        self.park_scratchpad(false)?;
 
         let workspace = self.focused_workspace_mut()?;
         workspace.new_monocle_container()?;
@@ -3942,7 +3979,7 @@ impl WindowManager {
 
         if self.focused_workspace_idx()? != idx {
             self.abort_pan_for_workspace_switch();
-            self.minimize_floats_before_switch(idx)?;
+            self.park_scratchpad(false)?;
             transition::remember_departure(
                 self.focused_workspace()?
                     .windows_on_show()
@@ -3999,6 +4036,7 @@ impl WindowManager {
     #[tracing::instrument(skip(self))]
     pub fn new_workspace(&mut self) -> eyre::Result<()> {
         tracing::info!("adding new workspace");
+        self.park_scratchpad(false)?;
 
         let mouse_follows_focus = self.mouse_follows_focus;
         let monitor = self
@@ -4043,6 +4081,7 @@ impl WindowManager {
     ///
     /// [`known_hwnds`]: `Self.known_hwnds`
     pub fn update_known_hwnds(&mut self) {
+        self.sync_float_layer();
         tracing::trace!("updating list of known hwnds");
         let mut known_hwnds = HashMap::new();
         for (m_idx, monitor) in self.monitors().iter().enumerate() {

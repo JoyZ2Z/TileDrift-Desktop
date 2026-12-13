@@ -35,6 +35,7 @@ use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
 use crate::winevent::WinEvent;
+use crate::workspace::MinimizedOrigin;
 use crate::workspace::Workspace;
 use crate::workspace::WorkspaceLayer;
 
@@ -134,7 +135,7 @@ fn should_retry_scrolling_foreground(
         && offscreen_scrolling_focus_event(event, workspace, Some(event.hwnd())).is_some()
 }
 
-struct ScrollingForegroundRetry {
+struct ForegroundRetry {
     event: WindowManagerEvent,
     workspace: (usize, usize),
     timer: crossbeam_channel::Receiver<Instant>,
@@ -225,7 +226,7 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 
     std::thread::spawn(move || {
         tracing::info!("listening");
-        let mut pending: Option<ScrollingForegroundRetry> = None;
+        let mut pending: Option<ForegroundRetry> = None;
         loop {
             let timer = pending
                 .as_ref()
@@ -280,7 +281,7 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
                             )
                         })
                     })
-                    .map(|workspace| ScrollingForegroundRetry {
+                    .map(|workspace| ForegroundRetry {
                         event,
                         workspace,
                         timer: crossbeam_channel::after(Duration::from_millis(32)),
@@ -299,10 +300,10 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 }
 
 impl WindowManager {
-    fn forget_minimized_window(&mut self, hwnd: isize) {
+    pub(crate) fn forget_minimized_window(&mut self, hwnd: isize) {
         for monitor in self.monitors_mut() {
             for workspace in monitor.workspaces_mut() {
-                workspace.scrolling_minimized.forget(hwnd);
+                workspace.minimized_tiles.forget(hwnd);
                 workspace.minimized_origins.remove(&hwnd);
             }
         }
@@ -321,6 +322,38 @@ impl WindowManager {
             })
     }
 
+    fn minimized_float_home(&self, hwnd: isize) -> Option<(usize, usize)> {
+        if self.known_hwnds.contains_key(&hwnd) || self.scratchpad.contains(hwnd) {
+            return None;
+        }
+        self.minimized_window_origin(hwnd).filter(|&(m, w)| {
+            self.monitors()[m].workspaces()[w]
+                .minimized_origins
+                .get(&hwnd)
+                == Some(&MinimizedOrigin::Floating)
+        })
+    }
+
+    // Do not select this window just because its process requested Show.
+    // Return whether the restored float needs to be cloaked on an inactive desk.
+    fn reattach_background_float(
+        &mut self,
+        window: Window,
+        (m, w): (usize, usize),
+    ) -> Option<bool> {
+        let monitor = self.monitors_mut().get_mut(m)?;
+        let inactive = monitor.focused_workspace_idx() != w;
+        let home = monitor.workspaces_mut().get_mut(w)?;
+        if home.minimized_origins.get(&window.hwnd) != Some(&MinimizedOrigin::Floating) {
+            return None;
+        }
+        if !home.contains_window(window.hwnd) {
+            home.floating_windows_mut().push_back(window);
+        }
+        self.forget_minimized_window(window.hwnd);
+        Some(inactive)
+    }
+
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     #[tracing::instrument(skip(self, event), fields(event = event.title(), winevent = event.winevent(), hwnd = event.hwnd()))]
     pub fn process_event(&mut self, mut event: WindowManagerEvent) -> eyre::Result<()> {
@@ -331,6 +364,17 @@ impl WindowManager {
             crate::animation::native_dispatcher::NativeDispatcher::supersede_move(event.hwnd());
             crate::windows_api::chromium::forget(event.hwnd());
             self.forget_minimized_window(event.hwnd());
+        }
+        // Handle identity loss even during pause. HWNDs are recycled by Windows.
+        if self.scratchpad.contains(event.hwnd())
+            && (self.is_paused
+                || !matches!(
+                    event,
+                    WindowManagerEvent::Destroy(..) | WindowManagerEvent::Unmanage(..)
+                ))
+            && !self.scratchpad.owns(event.hwnd())
+        {
+            self.retire_pad(event.hwnd());
         }
         if self.is_paused {
             tracing::trace!("ignoring while paused");
@@ -378,6 +422,76 @@ impl WindowManager {
                     self.switcher_active = true;
                 }
                 return Ok(());
+            }
+        }
+        // A parked HWND is not a tile on its former workspace. Discard delayed
+        // Show/Uncloak notifications; only an actual foreground selection recalls it.
+        if legacy_switcher_selection {
+            self.switcher_active = false;
+        }
+        if self.scratchpad.parked(hwnd) {
+            let before = State::from(self.as_ref());
+            match event {
+                WindowManagerEvent::Hide(..) if event.window().is_visible() => return Ok(()),
+                WindowManagerEvent::Destroy(..)
+                | WindowManagerEvent::Unmanage(..)
+                | WindowManagerEvent::Hide(..) => {
+                    if self.scratchpad.owns(hwnd) {
+                        event.window().restore_real(false);
+                    }
+                    self.retire_pad(hwnd);
+                }
+                _ if (legacy_switcher_selection
+                    || (native_foreground && !event.window().is_cloaked().unwrap_or(true)))
+                    && WindowsApi::foreground_window().ok() == Some(hwnd) =>
+                {
+                    self.switcher_active = false;
+                    self.cancel_workspace_pan()?;
+                    self.run_pad(crate::core::ScratchpadAction::Activate(hwnd))?;
+                }
+                _ => return Ok(()),
+            }
+            self.update_known_hwnds();
+            notify_subscribers(
+                Notification {
+                    event: NotificationEvent::WindowManager(event),
+                    state: self.as_ref().into(),
+                },
+                before.has_been_modified(self.as_ref()),
+            )?;
+            border_manager::send_notification(None);
+            transparency_manager::send_notification();
+            return Ok(());
+        }
+        if self.scratchpad.contains(hwnd) {
+            match event {
+                WindowManagerEvent::Destroy(..) | WindowManagerEvent::Unmanage(..) => {
+                    self.scratchpad.forget(hwnd)
+                }
+                WindowManagerEvent::Hide(..) if !event.window().is_visible() => {
+                    self.scratchpad.forget(hwnd);
+                    self.forget_minimized_window(hwnd);
+                }
+                WindowManagerEvent::Minimize(..)
+                    if !crate::monitor_reconciliator::display_change_in_progress(
+                        std::time::Duration::from_secs(10),
+                    ) =>
+                {
+                    let before = State::from(self.as_ref());
+                    self.hide_pad_member(hwnd)?;
+                    self.update_known_hwnds();
+                    notify_subscribers(
+                        Notification {
+                            event: NotificationEvent::WindowManager(event),
+                            state: self.as_ref().into(),
+                        },
+                        before.has_been_modified(self.as_ref()),
+                    )?;
+                    border_manager::send_notification(None);
+                    transparency_manager::send_notification();
+                    return Ok(());
+                }
+                _ => {}
             }
         }
         let known_owner = self.known_hwnds.get(&hwnd).copied();
@@ -428,6 +542,10 @@ impl WindowManager {
                     reveal_current_scrolling_selection(workspace, hwnd, foreground)
                 });
                 if !scroll_current_workspace {
+                    if foreground == Some(hwnd) {
+                        self.scratchpad.focused(hwnd);
+                        self.sync_float_layer();
+                    }
                     return Ok(());
                 }
                 None
@@ -449,6 +567,29 @@ impl WindowManager {
                 WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
             )
             && self.minimized_window_origin(event.hwnd()).is_some()
+        {
+            return Ok(());
+        }
+
+        // A minimized float is detached from the live ring, not from its desk.
+        // Resolve it before generic Show can apply first-placement/tiling rules.
+        let float_home = if !switcher_selected
+            && (native_foreground
+                || matches!(
+                    event,
+                    WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
+                )) {
+            self.minimized_float_home(hwnd)
+        } else {
+            None
+        };
+        if float_home.is_some()
+            && (self.switcher_active
+                || !WindowsApi::is_window(hwnd)
+                || event.window().is_miminized()
+                || !event.window().is_visible()
+                || crate::animation::transition::is_exiting(hwnd)
+                || crate::animation::transition::is_passive_departure(hwnd))
         {
             return Ok(());
         }
@@ -482,6 +623,7 @@ impl WindowManager {
         let mut rule_debug = RuleDebug::default();
 
         let should_manage = switcher_selected
+            || float_home.is_some()
             || scroll_current_workspace
             || event.window().should_manage(Some(event), &mut rule_debug)?;
 
@@ -602,7 +744,19 @@ impl WindowManager {
         let initial_state = State::from(self.as_ref());
         let mut reconciled_focus = false;
 
-        if let Some(target) = switcher_target {
+        if let Some((m, w)) = float_home
+            && WindowsApi::foreground_window().ok() != Some(hwnd)
+        {
+            // A background restore must not change workspace or take focus.
+            // A following real activation will use the normal known-owner path.
+            let Some(inactive) = self.reattach_background_float(event.window(), (m, w)) else {
+                return Ok(());
+            };
+            if inactive {
+                event.window().hide();
+            }
+            reconciled_focus = true;
+        } else if let Some(target) = switcher_target.or(float_home) {
             self.cancel_workspace_pan()?;
             self.perform_reconciliation(event.window(), target, true)?;
             self.forget_minimized_window(event.hwnd());
@@ -821,6 +975,8 @@ impl WindowManager {
                 already_moved_window_handles.remove(&window.hwnd);
             }
             WindowManagerEvent::FocusChange(_, _) if reconciled_focus => {}
+            WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
+                if float_home.is_some() && reconciled_focus => {}
             WindowManagerEvent::FocusChange(_, window)
                 if !owns_event_target(self.focused_workspace()?, window.hwnd, false) =>
             {
@@ -880,7 +1036,8 @@ impl WindowManager {
                         }
                     }
                     Some(idx) => {
-                        if let Some(_window) = workspace.floating_windows().get(idx) {
+                        if idx < workspace.floating_windows().len() {
+                            workspace.floating_windows.focus(idx);
                             workspace.layer = WorkspaceLayer::Floating;
                         }
                     }
@@ -978,7 +1135,7 @@ impl WindowManager {
 
                         if !workspace_contains_window && needs_reconciliation.is_none() {
                             let restored = !matches!(event, WindowManagerEvent::Manage(_))
-                                && workspace.restore_scrolling_minimized(window);
+                                && workspace.restore_minimized_tile(window);
                             if restored {
                                 workspace.layer = WorkspaceLayer::Tiling;
                                 self.update_focused_workspace(false, false)?;
@@ -1121,6 +1278,7 @@ impl WindowManager {
             WindowManagerEvent::MoveResizeEnd(_, window) => {
                 // the workspace is as it was when the user took hold, which is what the
                 // end of a drag is worked out from, with steps or without
+                let pinned = self.pinned_resize(window.hwnd);
                 let _snapping = self.live_resize_end();
                 let _verify =
                     known_owner.map(|_| crate::windows_api::chromium::AfterResize(window.hwnd));
@@ -1216,8 +1374,11 @@ impl WindowManager {
                 {
                     // If we have moved across the monitors, use that override, otherwise determine
                     // if a move has taken place by ruling out a resize
+                    let (old_position, new_position) =
+                        pinned.unwrap_or((old_position, new_position));
                     let is_move = moved_across_monitors
-                        || (new_position.right == old_position.right
+                        || (pinned.is_none()
+                            && new_position.right == old_position.right
                             && new_position.bottom == old_position.bottom);
 
                     if is_move {
@@ -1337,7 +1498,12 @@ impl WindowManager {
                         }
 
                         // Also puts back a window dragged by an edge with no neighbour
-                        if new_position != old_position {
+                        if new_position.right != old_position.right
+                            && self.focused_workspace()?.is_scrolling()
+                        {
+                            self.focused_workspace_mut()?.pan_scrolling_within_view(0.0);
+                        }
+                        if pinned.is_some() || new_position != old_position {
                             self.update_focused_workspace(false, false)?;
                         }
                     }
@@ -1387,6 +1553,9 @@ impl WindowManager {
             window.center(&self.focused_monitor_work_area()?, true)?;
         }
 
+        if native_foreground && WindowsApi::foreground_window().ok() == Some(hwnd) {
+            self.scratchpad.focused(hwnd);
+        }
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
@@ -1495,6 +1664,9 @@ impl WindowManager {
             crate::animation::transition::relinquish_workspace_slides();
         }
         self.focus_monitor(m_idx)?;
+        if changed_workspace {
+            self.park_scratchpad(false)?;
+        }
         let mouse_follows_focus = self.mouse_follows_focus;
         let offset = self.work_area_offset;
 
@@ -1510,11 +1682,11 @@ impl WindowManager {
                     && let Some(layer) = workspace.minimized_origins.get(&window.hwnd)
                 {
                     match layer {
-                        WorkspaceLayer::Floating => {
+                        MinimizedOrigin::Floating => {
                             workspace.floating_windows_mut().push_back(window)
                         }
-                        WorkspaceLayer::Tiling => {
-                            if !workspace.restore_scrolling_minimized(window) {
+                        MinimizedOrigin::Tiling(_) => {
+                            if !workspace.restore_minimized_tile(window) {
                                 workspace.new_container_for_window(window);
                             }
                         }
@@ -1592,7 +1764,89 @@ mod switcher_workspace_tests {
     use crate::container::Container;
     use crate::window_manager_event::WindowManagerEvent;
     use crate::winevent::WinEvent;
-    use crate::workspace::{Workspace, WorkspaceLayer};
+    use crate::workspace::{MinimizedOrigin, Workspace};
+
+    #[test]
+    fn background_restore_stays_on_original_desk_without_stealing_focus() {
+        let socket = std::path::PathBuf::from(format!("fo-{}.sock", uuid::Uuid::new_v4()));
+        let (_, rx) = crossbeam_channel::bounded(1);
+        let mut wm = super::WindowManager::new(rx, Some(socket.clone())).unwrap();
+        let mut m = crate::monitor::new(
+            0,
+            Rect::default(),
+            Rect::default(),
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            None,
+        );
+        m.focus_workspace(1).unwrap();
+        m.workspaces_mut()[0]
+            .minimized_origins
+            .insert(-5, MinimizedOrigin::Floating);
+        m.workspaces_mut()[0]
+            .minimized_origins
+            .insert(-6, MinimizedOrigin::Tiling(0));
+        wm.monitors_mut().push_back(m);
+        assert_eq!(wm.minimized_float_home(-5), Some((0, 0)));
+        assert_eq!(wm.minimized_float_home(-6), None);
+        assert_eq!(wm.reattach_background_float(Window::from(-5), (0, 1)), None);
+        assert_eq!(
+            wm.reattach_background_float(Window::from(-5), (0, 0)),
+            Some(true)
+        );
+        assert_eq!(wm.reattach_background_float(Window::from(-5), (0, 0)), None);
+        assert_eq!(wm.minimized_float_home(-5), None);
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
+        assert!(!wm.focused_workspace().unwrap().contains_window(-5));
+        assert_eq!(wm.monitors()[0].workspaces()[0].floating_windows().len(), 1);
+        assert_eq!(wm.minimized_window_origin(-6), Some((0, 0)));
+        drop(wm);
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn minimizing_tiles_out_of_order_preserves_flat_slots() {
+        let mut ws = Workspace::default();
+        for idx in 0..4 {
+            let mut container = Container::default();
+            container.add_window(Window::from(20 + idx as isize));
+            ws.insert_container_at_idx(idx, container);
+        }
+        ws.floating_windows_mut().push_back(Window::from(30));
+        ws.remember_minimized_window(30);
+        for h in [21, 23, 20, 22] {
+            ws.remember_minimized_window(h);
+            ws.remember_minimized_window(h);
+            let idx = ws.container_idx_for_window(h).unwrap();
+            ws.remove_container_by_idx(idx);
+            assert_eq!(
+                ws.minimized_origins[&h],
+                MinimizedOrigin::Tiling((h - 20) as usize)
+            );
+        }
+        assert_eq!(ws.minimized_origins[&30], MinimizedOrigin::Floating);
+    }
+
+    #[test]
+    fn subscriber_snapshot_exports_both_layers_and_rejects_stale_handles() {
+        let mut ws = Workspace::default();
+        ws.minimized_origins.insert(1, MinimizedOrigin::Tiling(0));
+        ws.minimized_origins.insert(2, MinimizedOrigin::Floating);
+        let wire = serde_json::to_value(&ws).unwrap();
+        assert_eq!(
+            wire["minimized_origins"],
+            serde_json::json!({"1":{"Tiling":0},"2":"Floating"})
+        );
+        let saved: Workspace = serde_json::from_value(wire).unwrap();
+        assert!(saved.minimized_origins.is_empty());
+        assert!(
+            serde_json::to_value(saved)
+                .unwrap()
+                .get("minimized_origins")
+                .is_none()
+        );
+    }
 
     #[test]
     fn a_late_hide_after_minimize_keeps_the_remembered_origin() {
@@ -1612,8 +1866,8 @@ mod switcher_workspace_tests {
         tile.add_window(Window::from(1));
         ws.insert_container_at_idx(0, tile);
         ws.floating_windows_mut().push_back(Window::from(2));
-        ws.minimized_origins.insert(3, WorkspaceLayer::Tiling);
-        ws.minimized_origins.insert(4, WorkspaceLayer::Floating);
+        ws.minimized_origins.insert(3, MinimizedOrigin::Tiling(0));
+        ws.minimized_origins.insert(4, MinimizedOrigin::Floating);
         for hwnd in [1, 2] {
             assert!(super::owns_event_target(&ws, hwnd, false));
         }
@@ -1832,7 +2086,7 @@ mod switcher_workspace_tests {
         assert!(source.is_empty());
         assert_eq!(
             source.minimized_origins.get(&floating.hwnd),
-            Some(&WorkspaceLayer::Floating)
+            Some(&MinimizedOrigin::Floating)
         );
         assert!(!current.minimized_origins.contains_key(&floating.hwnd));
 
@@ -1845,7 +2099,7 @@ mod switcher_workspace_tests {
         assert!(source.is_empty());
         assert_eq!(
             source.minimized_origins.get(&tiled.hwnd),
-            Some(&WorkspaceLayer::Tiling)
+            Some(&MinimizedOrigin::Tiling(0))
         );
     }
 }

@@ -42,7 +42,8 @@ use lazy_static::lazy_static;
 use monitor_reconciliator::MonitorNotification;
 use std::collections::HashMap;
 
-mod floating_occlusion;
+mod scratchpad;
+mod focus_recovery;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;

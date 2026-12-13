@@ -13,6 +13,8 @@
 //! ends the same with its steps as without them, and one that goes back to where
 //! it began puts the neighbours back.
 
+mod edge;
+
 use crate::WindowsApi;
 use crate::animation::ANIMATION_DURATION_GLOBAL;
 use crate::animation::native_frame;
@@ -46,9 +48,11 @@ const STEP_INTERVAL: Duration = Duration::from_millis(16);
 /// seen catching up
 pub struct Snapping {
     previous_anchor: Option<(isize, i32)>,
+    previous_pinned: isize,
 }
 
 thread_local! {
+    static PINNED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static RESIZE_PREVIEW_ANCHOR: std::cell::Cell<Option<(isize, i32)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -63,6 +67,7 @@ impl Snapping {
         STEPPING.store(true, Ordering::SeqCst);
         Self {
             previous_anchor: RESIZE_PREVIEW_ANCHOR.replace(None),
+            previous_pinned: PINNED.replace(0),
         }
     }
 
@@ -76,6 +81,7 @@ impl Snapping {
 impl Drop for Snapping {
     fn drop(&mut self) {
         RESIZE_PREVIEW_ANCHOR.set(self.previous_anchor);
+        PINNED.set(self.previous_pinned);
         STEPPING.store(false, Ordering::SeqCst);
         PACED.store(false, Ordering::SeqCst);
     }
@@ -345,6 +351,7 @@ static STEPS: OnceLock<Sender<()>> = OnceLock::new();
 
 /// What the workspace was when the user took hold of the edge of a window
 struct Kept {
+    edge: Option<edge::Drag>,
     hwnd: isize,
     monitor_idx: usize,
     workspace_idx: usize,
@@ -360,10 +367,25 @@ struct Kept {
     stepped: bool,
 }
 
+fn resize_room(workspace: &crate::workspace::Workspace) -> Option<i32> {
+    let room = workspace.scrolling_view_width()?
+        - 2 * (workspace.globals.border_offset
+            + workspace.globals.border_width
+            + workspace
+                .container_padding
+                .or(workspace.globals.container_padding)
+                .unwrap_or_default());
+    Some(room)
+}
+
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
 /// Whether the window is one that the user has hold of by an edge, which is
 /// theirs until they let go: it is not put on its tile by a layout
+pub(crate) fn native_drag_owns(hwnd: isize) -> bool {
+    is_dragging(hwnd) && PINNED.get() != hwnd
+}
+
 pub fn is_dragging(hwnd: isize) -> bool {
     hwnd != 0 && DRAGGED.load(Ordering::Relaxed) == hwnd
 }
@@ -608,7 +630,17 @@ impl WindowManager {
             return;
         }
 
+        let edge = (workspace.is_scrolling() && workspace.containers().len() > 1)
+            .then(|| {
+                let tile = *workspace
+                    .latest_layout
+                    .get(workspace.container_idx_for_window(hwnd)?)?;
+                let room = resize_room(workspace)?;
+                edge::Drag::start(hwnd, tile, self.focused_monitor()?.size, room)
+            })
+            .flatten();
         *KEPT.lock() = Some(Kept {
+            edge,
             hwnd,
             monitor_idx,
             workspace_idx,
@@ -637,12 +669,16 @@ impl WindowManager {
             return Ok(());
         }
 
-        let now = WindowsApi::window_rect(kept.hwnd)?;
+        let pinned = kept.edge.as_ref().and_then(edge::Drag::target);
+        let now = match pinned {
+            Some(rect) => rect,
+            None => WindowsApi::window_rect(kept.hwnd)?,
+        };
 
         // a window moved by its title bar changes no tile until it is let go,
         // and a drag that has gone back to where it began is a step that puts
         // the neighbours back
-        if !is_resized(&kept.started_from, &now) && !kept.stepped {
+        if pinned.is_none() && !is_resized(&kept.started_from, &now) && !kept.stepped {
             return Ok(());
         }
 
@@ -672,7 +708,11 @@ impl WindowManager {
         let tile = workspace
             .container_idx_for_window(kept.hwnd)
             .and_then(|idx| kept.latest_layout.get(idx));
-        let started_from = drag_origin(&kept.started_from, &now, tile);
+        let started_from = if pinned.is_some() {
+            tile.copied().unwrap_or(kept.started_from)
+        } else {
+            drag_origin(&kept.started_from, &now, tile)
+        };
 
         for (edge, sizing, by) in edges_moved(&started_from, &now) {
             self.resize_window(edge, sizing, by, false)?;
@@ -680,12 +720,51 @@ impl WindowManager {
 
         kept.stepped = true;
 
-        let _snapping = Snapping::for_drag(kept.hwnd, now.left);
+        // Once there is no more content beyond an end, the native edge
+        // would move the whole strip into empty space. Transfer ownership
+        // only on that boundary, preserving the displacement already made.
+        let mut taking_over = false;
+        if kept.edge.is_none()
+            && let Some(tile) = tile.copied()
+            && now.right < tile.right
+        {
+            let ws = self.focused_workspace_mut()?;
+            if ws.resize_reaches_strip_end()
+                && let Some(room) = resize_room(ws)
+            {
+                kept.edge = edge::Drag::handoff(kept.hwnd, tile, now, room);
+                taking_over = kept.edge.is_some();
+            }
+        }
+        let _snapping = if pinned.is_some() || taking_over {
+            self.focused_workspace_mut()?.pan_scrolling_within_view(0.0);
+            let step = Snapping::new(true);
+            PINNED.set(kept.hwnd);
+            step
+        } else {
+            Snapping::for_drag(kept.hwnd, now.left)
+        };
         native_frame::with_frame(|| {
             self.focused_monitor_mut()
                 .ok_or_else(|| eyre::eyre!("there is no monitor"))
                 .and_then(|monitor| monitor.update_focused_workspace(monitor_offset))
         })
+    }
+
+    pub(crate) fn pinned_resize(&self, hwnd: isize) -> Option<(Rect, Rect)> {
+        let kept = KEPT.lock();
+        let k = kept.as_ref()?;
+        let ws = self.focused_workspace().ok()?;
+        if hwnd != k.hwnd
+            || self.focused_monitor_idx() != k.monitor_idx
+            || self.focused_workspace_idx().ok() != Some(k.workspace_idx)
+            || !ws.is_scrolling()
+            || ws.containers().len() != k.containers
+        {
+            return None;
+        }
+        let tile = *k.latest_layout.get(ws.container_idx_for_window(hwnd)?)?;
+        Some((tile, k.edge.as_ref()?.target()?))
     }
 
     /// The user has let go: the workspace is what it was when they took hold,

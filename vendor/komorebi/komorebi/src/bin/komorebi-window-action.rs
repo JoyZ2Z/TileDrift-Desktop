@@ -15,13 +15,23 @@ fn main() -> color_eyre::Result<()> {
     {
         return control(action);
     }
+    use komorebi::core::ScratchpadAction as Pad;
     let message = match args.as_slice() {
-        [action, hwnd, monitor, workspace] if action == "minimize-covered" => {
-            SocketMessage::MinimizeCoveredFloats(
-                hwnd.parse()?,
-                monitor.parse()?,
-                workspace.parse()?,
-            )
+        [action, key] if action == "scratchpad" => {
+            SocketMessage::ToggleScratchpad(match key.as_str() {
+                "recent" => Pad::Recent,
+                "all" => Pad::All,
+                "prev" => Pad::Previous,
+                "next" => Pad::Next,
+                _ => Pad::Pick(key.parse()?),
+            })
+        }
+        [action, op, hwnd] if action == "scratchpad" => {
+            SocketMessage::ToggleScratchpad(match op.as_str() {
+                "add" => Pad::Add(hwnd.parse()?),
+                "remove" => Pad::Remove(hwnd.parse()?),
+                _ => return Ok(()),
+            })
         }
         [action, hwnd] if action == "recover-focus" => {
             SocketMessage::RecoverTiledFocus(hwnd.parse()?)

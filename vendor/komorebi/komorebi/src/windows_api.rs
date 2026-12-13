@@ -253,6 +253,7 @@ impl<T> ProcessWindowsCrateResult<T> for WindowsCrateResult<T> {
 pub struct WindowsApi;
 
 pub(crate) mod chromium;
+pub(crate) mod float_layer;
 
 fn scrolling_visible_width(rect: Rect, view: Rect) -> i32 {
     ((rect.left + rect.right).min(view.left + view.right) - rect.left.max(view.left)).max(0)
@@ -910,9 +911,9 @@ impl WindowsApi {
         Self::show_window(hwnd, SW_MINIMIZE);
     }
 
-    pub(crate) fn minimize_without_activating(hwnd: isize) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
-        unsafe { ShowWindowAsync(HWND(as_ptr!(hwnd)), SW_SHOWMINNOACTIVE) }.as_bool()
+    pub(crate) fn has_owner(hwnd: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
+        unsafe { GetWindow(HWND(as_ptr!(hwnd)), GW_OWNER) }.is_ok_and(|h| !h.0.is_null())
     }
 
     pub(crate) fn alt_is_down() -> bool {

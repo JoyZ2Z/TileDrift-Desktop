@@ -28,7 +28,7 @@ use crate::animation::prefix::new_animation_key;
 use crate::animation::transition;
 use crate::border_manager;
 use crate::cloaked;
-use crate::com::SetCloak;
+use crate::com::try_set_cloak;
 use crate::core::ApplicationIdentifier;
 use crate::core::HidingBehaviour;
 use crate::core::Rect;
@@ -458,7 +458,7 @@ impl Window {
 
         // a window that the user has hold of by an edge is where they put it, until
         // they let go
-        if live_resize::is_dragging(self.hwnd) {
+        if live_resize::native_drag_owns(self.hwnd) {
             return Ok(());
         }
 
@@ -570,32 +570,47 @@ impl Window {
     }
 
     pub fn hide_with_border(self, hide_border: bool) {
+        self.try_hide(hide_border);
+    }
+
+    pub(crate) fn try_hide(self, hide_border: bool) -> bool {
         crate::windows_api::chromium::forget(self.hwnd);
-        // a workspace that is sliding out hides its windows itself, when their
-        // ghosts are up
+        // Workspace transitions hide their own outgoing windows.
         if transition::is_exiting(self.hwnd) {
-            return;
+            return false;
         }
-
-        let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
-        if !programmatically_hidden_hwnds.contains(&self.hwnd) {
-            programmatically_hidden_hwnds.push(self.hwnd);
-        }
-
-        let hiding_behaviour = HIDING_BEHAVIOUR.lock();
-
-        #[allow(deprecated)]
-        match *hiding_behaviour {
-            HidingBehaviour::Hide => WindowsApi::hide_window(self.hwnd),
-            HidingBehaviour::Minimize => WindowsApi::minimize_window(self.hwnd),
-            HidingBehaviour::Cloak => {
-                SetCloak(self.hwnd(), 1, 2);
-                cloaked::record(&programmatically_hidden_hwnds);
-            }
+        if !self.set_hidden(true) {
+            return false;
         }
         if hide_border {
             border_manager::hide_border(self.hwnd);
         }
+        true
+    }
+
+    // Only commit the recovery record after Shell accepted the operation.
+    #[allow(deprecated)]
+    fn set_hidden(self, hide: bool) -> bool {
+        let mut hidden = HIDDEN_HWNDS.lock();
+        let mode = *HIDING_BEHAVIOUR.lock();
+        // Layout tests use synthetic HWNDs. Never issue shell operations for them.
+        if !cfg!(test) {
+            match (mode, hide) {
+                (HidingBehaviour::Cloak, _) => {
+                    if !try_set_cloak(self.hwnd(), 1, if hide { 2 } else { 0 }) {
+                        return false;
+                    }
+                }
+                (HidingBehaviour::Hide, true) => WindowsApi::hide_window(self.hwnd),
+                (HidingBehaviour::Minimize, true) => WindowsApi::minimize_window(self.hwnd),
+                (_, false) => WindowsApi::restore_window(self.hwnd),
+            }
+        }
+        let changed = update_hidden(&mut hidden, self.hwnd, hide);
+        if changed && matches!(mode, HidingBehaviour::Cloak) {
+            cloaked::record(&hidden);
+        }
+        true
     }
 
     pub fn hide(self) {
@@ -612,30 +627,14 @@ impl Window {
         self.restore_real(restore_border);
     }
 
-    pub(crate) fn restore_real(self, restore_border: bool) {
-        let mut programmatically_hidden_hwnds = HIDDEN_HWNDS.lock();
-        if let Some(idx) = programmatically_hidden_hwnds
-            .iter()
-            .position(|&hwnd| hwnd == self.hwnd)
-        {
-            programmatically_hidden_hwnds.remove(idx);
-        }
-
-        let hiding_behaviour = HIDING_BEHAVIOUR.lock();
-
-        #[allow(deprecated)]
-        match *hiding_behaviour {
-            HidingBehaviour::Hide | HidingBehaviour::Minimize => {
-                WindowsApi::restore_window(self.hwnd);
-            }
-            HidingBehaviour::Cloak => {
-                SetCloak(self.hwnd(), 1, 0);
-                cloaked::record(&programmatically_hidden_hwnds);
-            }
+    pub(crate) fn restore_real(self, restore_border: bool) -> bool {
+        if !self.set_hidden(false) {
+            return false;
         }
         if restore_border {
             border_manager::show_border(self.hwnd);
         }
+        true
     }
 
     pub fn restore(self) {
@@ -1490,4 +1489,26 @@ pub fn should_act_individual(
     }
 
     should_act
+}
+
+// Repeated focus/retile notifications do not require rewriting an identical file.
+fn update_hidden(hidden: &mut Vec<isize>, hwnd: isize, hide: bool) -> bool {
+    match (hidden.iter().position(|&h| h == hwnd), hide) {
+        (None, true) => hidden.push(hwnd),
+        (Some(i), false) => {
+            hidden.swap_remove(i);
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[test]
+fn hidden_registry_is_idempotent() {
+    let mut ids = vec![10];
+    assert!(!update_hidden(&mut ids, 10, true));
+    assert!(!update_hidden(&mut ids, 20, false));
+    assert!(update_hidden(&mut ids, 20, true));
+    assert!(update_hidden(&mut ids, 10, false));
+    assert_eq!(ids, [20]);
 }

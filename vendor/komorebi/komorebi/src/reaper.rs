@@ -123,6 +123,11 @@ fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result<()>
             }
 
             crate::transparency_manager::release(*hwnd);
+            if wm.scratchpad.contains(*hwnd) {
+                // An orphan may never have delivered a matching Destroy event.
+                wm.scratchpad.forget(*hwnd);
+                wm.forget_minimized_window(*hwnd);
+            }
             wm.known_hwnds.remove(hwnd);
 
             notify_subscribers(

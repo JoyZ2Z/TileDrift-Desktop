@@ -1390,6 +1390,8 @@ impl StaticConfig {
             workspace_pan: None,
             workspace_pan_token: 0,
             switcher_active: false,
+            scratchpad: Default::default(),
+            float_layer: Default::default(),
         };
 
         #[allow(deprecated)]

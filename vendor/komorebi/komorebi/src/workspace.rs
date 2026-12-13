@@ -118,10 +118,20 @@ pub struct Workspace {
     pub(crate) scrolling_min_widths: HashMap<isize, crate::scrolling::ScrollingMinWidth>,
     #[serde(skip)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
-    pub(crate) scrolling_minimized: crate::scrolling::ScrollingMinimized,
-    #[serde(skip)]
-    #[cfg_attr(feature = "schemars", schemars(skip))]
-    pub(crate) minimized_origins: HashMap<isize, WorkspaceLayer>,
+    pub(crate) minimized_tiles: crate::scrolling::MinimizedTiles,
+    // Both layers retain their workspace while minimized. Never trust HWNDs
+    // from a saved state as proof of a minimized window's identity.
+    #[serde(default, skip_deserializing, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) minimized_origins: HashMap<isize, MinimizedOrigin>,
+}
+
+/// The tile index is for the task strip only. Container and stack
+/// restoration uses stable identities independently of this hint.
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub(crate) enum MinimizedOrigin {
+    Tiling(usize),
+    Floating,
 }
 
 #[derive(Debug, Default, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,7 +192,7 @@ impl Default for Workspace {
             scrolling: None,
             scrolling_width_targets: Vec::new(),
             scrolling_min_widths: HashMap::new(),
-            scrolling_minimized: Default::default(),
+            minimized_tiles: Default::default(),
             minimized_origins: HashMap::new(),
         }
     }
@@ -1217,19 +1227,43 @@ impl Workspace {
     }
 
     pub(crate) fn remember_minimized_window(&mut self, hwnd: isize) {
-        if self.contains_window(hwnd) {
-            let layer = if self
-                .floating_windows()
-                .iter()
-                .any(|window| window.hwnd == hwnd)
-            {
-                WorkspaceLayer::Floating
-            } else {
-                WorkspaceLayer::Tiling
-            };
-            self.minimized_origins.insert(hwnd, layer);
-            self.remember_scrolling_minimize(hwnd);
+        if !self.contains_window(hwnd) || self.minimized_origins.contains_key(&hwnd) {
+            return;
         }
+        let origin = if self
+            .floating_windows()
+            .iter()
+            .any(|window| window.hwnd == hwnd)
+        {
+            MinimizedOrigin::Floating
+        } else {
+            // Match the flattened order used by the bar. Detached tiles no
+            // longer occur in the containers but still occupy their own slots.
+            let mut index = self
+                .containers()
+                .iter()
+                .flat_map(|container| container.windows())
+                .take_while(|window| window.hwnd != hwnd)
+                .count();
+            let mut occupied: Vec<_> = self
+                .minimized_origins
+                .values()
+                .filter_map(|entry| match entry {
+                    MinimizedOrigin::Tiling(slot) => Some(*slot),
+                    MinimizedOrigin::Floating => None,
+                })
+                .collect();
+            occupied.sort_unstable();
+            for slot in occupied {
+                if slot > index {
+                    break;
+                }
+                index += 1;
+            }
+            self.remember_tile_position(hwnd);
+            MinimizedOrigin::Tiling(index)
+        };
+        self.minimized_origins.insert(hwnd, origin);
     }
 
     pub fn remove_window(&mut self, hwnd: isize) -> eyre::Result<()> {

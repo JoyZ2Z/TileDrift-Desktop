@@ -1,4 +1,4 @@
-//! Verify only suspected Chromium child offsets. No recurring timer and no
+//! Verify suspected Chromium and Weixin full-client child offsets. No recurring timer and no
 //! application resize. Never wait for the renderer on the WM thread.
 use super::*;
 use crate::animation::transition;
@@ -36,11 +36,55 @@ impl Surface {
     }
 }
 
+// Only these hosts have a known, direct, full-client rendering child.
+// A general Qt widget can intentionally lay out arbitrary children off-origin.
+fn weixin_host(class: &str, exe: &str) -> bool {
+    class
+        .strip_prefix("Qt")
+        .and_then(|s| s.strip_suffix("QWindowIcon"))
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+        && (exe.eq_ignore_ascii_case("Weixin.exe") || exe.eq_ignore_ascii_case("WeChat.exe"))
+}
+
+#[test]
+fn weixin_surface_is_app_scoped_and_full_client_only() {
+    assert!(weixin_host("Qt51514QWindowIcon", "Weixin.exe"));
+    assert!(!weixin_host("Qt51514QWindowIcon", "editor.exe"));
+    assert!(!weixin_host("Qt51514QWindowToolSaveBits", "Weixin.exe"));
+    let origin = POINT { x: 490, y: 453 };
+    let client = RECT {
+        left: 0,
+        top: 0,
+        right: 2140,
+        bottom: 1240,
+    };
+    let displaced = RECT {
+        left: 351,
+        top: 493,
+        right: 2491,
+        bottom: 1733,
+    };
+    assert!(displaced_surface(origin, client, displaced));
+    assert!(!displaced_surface(
+        origin,
+        client,
+        RECT {
+            right: 2490,
+            ..displaced
+        }
+    ));
+}
+
 fn sample(hwnd: isize) -> Option<Surface> {
+    let host = WindowsApi::real_window_class_w(hwnd).ok()?;
+    let weixin = match host.as_str() {
+        "Chrome_WidgetWin_1" => false,
+        name if name.starts_with("Qt") => true,
+        _ => return None,
+    };
     if !WindowsApi::is_window(hwnd)
         || WindowsApi::is_iconic(hwnd)
         || !WindowsApi::is_window_visible(hwnd)
-        || WindowsApi::real_window_class_w(hwnd).ok()? != "Chrome_WidgetWin_1"
         || crate::live_resize::is_dragging(hwnd)
         || crate::live_resize::tracked_by_pan(hwnd)
         || transition::is_entering(hwnd)
@@ -50,7 +94,11 @@ fn sample(hwnd: isize) -> Option<Surface> {
         return None;
     }
     let parent = HWND(hwnd as *mut _);
-    let class = windows::core::w!("Intermediate D3D Window");
+    let class = if weixin {
+        windows::core::w!("MMUIRenderSubWindowHW")
+    } else {
+        windows::core::w!("Intermediate D3D Window")
+    };
     let mut client = RECT::default();
     let mut origin = POINT::default();
     let mut rect = RECT::default();
@@ -68,6 +116,16 @@ fn sample(hwnd: isize) -> Option<Surface> {
     let parent_owner = WindowsApi::window_thread_process_id(hwnd);
     let gpu_owner = WindowsApi::window_thread_process_id(child);
     if [parent_owner.0, parent_owner.1, gpu_owner.0, gpu_owner.1].contains(&0) {
+        return None;
+    }
+    if weixin && !displaced_surface(origin, client, rect) {
+        forget(hwnd);
+        return None;
+    }
+    if weixin
+        && (parent_owner.0 != gpu_owner.0
+            || !weixin_host(&host, &crate::window::Window::from(hwnd).exe().ok()?))
+    {
         return None;
     }
     Some(Surface {
@@ -163,7 +221,7 @@ fn recheck(check: Check, first: Surface) {
         && next.same_target(last)
         && displaced_surface(last.origin, last.client, last.rect)
     {
-        tracing::debug!("Chromium child still displaced after one correction, hwnd={hwnd}");
+        tracing::debug!("Rendering child still displaced after one correction, hwnd={hwnd}");
     }
 }
 

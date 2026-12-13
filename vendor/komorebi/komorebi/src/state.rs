@@ -41,6 +41,7 @@ use crate::stackbar_manager::STACKBAR_TAB_WIDTH;
 use crate::stackbar_manager::STACKBAR_UNFOCUSED_TEXT_COLOUR;
 use crate::transparency_manager::TRANSPARENCY_ALPHA;
 use crate::transparency_manager::TRANSPARENCY_ENABLED;
+use crate::workspace::MinimizedOrigin;
 use crate::workspace::Workspace;
 use komorebi_themes::colour::Colour;
 use komorebi_themes::colour::Rgb;
@@ -59,6 +60,11 @@ pub struct State {
     pub monitor_usr_idx_map: HashMap<usize, usize>,
     #[serde(default)]
     pub pan_active: bool,
+    #[serde(default)]
+    pub scratchpad: Vec<isize>,
+    // Only written on a clean daemon exit, never in IPC notifications.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restart_minimized: Vec<(usize, usize, isize, u32, MinimizedOrigin)>,
     pub is_paused: bool,
     pub resize_delta: i32,
     pub new_window_behaviour: WindowContainerBehaviour,
@@ -74,10 +80,60 @@ pub struct State {
 }
 
 impl State {
+    pub fn for_restart(wm: &WindowManager) -> Self {
+        let mut state = Self::from(wm);
+        for (m, monitor) in wm.monitors().iter().enumerate() {
+            for (w, ws) in monitor.workspaces().iter().enumerate() {
+                for (&hwnd, &origin) in &ws.minimized_origins {
+                    let window = crate::Window::from(hwnd);
+                    let pid = window.process_id();
+                    if pid != 0 && window.is_miminized() && !wm.scratchpad.contains(hwnd) {
+                        state.restart_minimized.push((m, w, hwnd, pid, origin));
+                    }
+                }
+            }
+        }
+        state
+    }
+
+    pub(crate) fn recover_minimized(&mut self) {
+        for (m, w, hwnd, pid, origin) in self.restart_minimized.drain(..) {
+            let window = crate::Window::from(hwnd);
+            if pid == 0
+                || window.process_id() != pid
+                || !window.is_miminized()
+                || self.scratchpad.contains(&hwnd)
+                || self
+                    .monitors
+                    .elements()
+                    .iter()
+                    .flat_map(|mon| mon.workspaces())
+                    .any(|desk| {
+                        desk.contains_window(hwnd) || desk.minimized_origins.contains_key(&hwnd)
+                    })
+            {
+                continue;
+            }
+            if let Some(ws) = self
+                .monitors
+                .elements_mut()
+                .get_mut(m)
+                .and_then(|mon| mon.workspaces_mut().get_mut(w))
+            {
+                ws.minimized_origins.insert(hwnd, origin);
+            }
+        }
+        for monitor in self.monitors.elements_mut() {
+            for ws in monitor.workspaces_mut() {
+                ws.rebuild_minimized_slots();
+            }
+        }
+    }
+
     pub fn has_been_modified(&self, wm: &WindowManager) -> bool {
         let new = Self::from(wm);
 
-        if self.monitors != new.monitors {
+        if self.monitors != new.monitors || self.scratchpad != new.scratchpad {
             return true;
         }
 
@@ -291,8 +347,8 @@ impl From<&WindowManager> for State {
                             scrolling: None,
                             scrolling_width_targets: Vec::new(),
                             scrolling_min_widths: HashMap::new(),
-                            scrolling_minimized: Default::default(),
-                            minimized_origins: HashMap::new(),
+                            minimized_tiles: Default::default(),
+                            minimized_origins: workspace.minimized_origins.clone(),
                         })
                         .collect::<VecDeque<_>>();
                     ws.focus(monitor.workspaces.focused_idx());
@@ -312,6 +368,8 @@ impl From<&WindowManager> for State {
             monitors: stripped_monitors,
             monitor_usr_idx_map: wm.monitor_usr_idx_map.clone(),
             pan_active: wm.pan_active,
+            scratchpad: wm.scratchpad.handles(),
+            restart_minimized: Vec::new(),
             is_paused: wm.is_paused,
             work_area_offset: wm.work_area_offset,
             resize_delta: wm.resize_delta,

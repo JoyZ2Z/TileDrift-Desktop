@@ -1,0 +1,428 @@
+//! Explicit session-only membership. A shown member is one native float;
+//! a parked member is cloaked, detached and never routed to its former desk.
+use crate::core::ScratchpadAction as Action;
+use crate::window::Window;
+use crate::window_manager::WindowManager;
+use crate::windows_api::WindowsApi;
+use crate::workspace::WorkspaceLayer;
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    hwnd: isize,
+    pid: u32,
+    tiled: bool,
+    hidden: bool,
+}
+
+impl Entry {
+    fn live(self) -> bool {
+        self.pid != 0
+            && WindowsApi::is_window(self.hwnd)
+            && Window::from(self.hwnd).process_id() == self.pid
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Scratchpad {
+    entries: Vec<Entry>, // insertion order, never shuffled by focus
+    recent: Vec<isize>,  // least to most recently used, bounded by membership
+}
+
+impl Scratchpad {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub(crate) fn owns(&self, h: isize) -> bool {
+        self.get(h).is_some_and(Entry::live)
+    }
+    pub(crate) fn handles(&self) -> Vec<isize> {
+        self.entries.iter().map(|e| e.hwnd).collect()
+    }
+    fn get(&self, h: isize) -> Option<Entry> {
+        self.entries.iter().copied().find(|e| e.hwnd == h)
+    }
+    pub(crate) fn contains(&self, h: isize) -> bool {
+        self.get(h).is_some()
+    }
+    pub(crate) fn parked(&self, h: isize) -> bool {
+        self.get(h).is_some_and(|e| e.hidden)
+    }
+    fn register(&mut self, h: isize, pid: u32, tiled: bool) {
+        if !self.contains(h) {
+            self.entries.push(Entry {
+                hwnd: h,
+                pid,
+                tiled,
+                hidden: false,
+            });
+            self.recent.push(h);
+        }
+    }
+    fn mark(&mut self, h: isize, hidden: bool) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.hwnd == h) {
+            e.hidden = hidden;
+        }
+    }
+    pub(crate) fn focused(&mut self, h: isize) {
+        if self.recent.last() != Some(&h) && self.get(h).is_some_and(|e| !e.hidden) {
+            self.recent.retain(|&other| other != h);
+            self.recent.push(h);
+        }
+    }
+    pub(crate) fn forget(&mut self, h: isize) {
+        self.entries.retain(|e| e.hwnd != h);
+        self.recent.retain(|&other| other != h);
+    }
+    pub(crate) fn restore_on_exit(&mut self) {
+        for e in self.entries.drain(..) {
+            if e.hidden && e.live() {
+                Window::from(e.hwnd).restore_real(false);
+            }
+        }
+        self.recent.clear();
+    }
+
+    // None = stale/unsupported command, empty list = hide. Visibility,
+    // not foreground focus, controls both toggles.
+    fn desired(&self, action: Action) -> Option<Vec<isize>> {
+        let ids = self.handles();
+        let n = ids.len();
+        if n == 0 {
+            return None;
+        }
+        let last = self
+            .recent
+            .last()
+            .copied()
+            .and_then(|h| ids.iter().position(|&i| i == h))
+            .unwrap_or(n - 1);
+        let open = self.entries.iter().filter(|e| !e.hidden).count();
+        Some(match action {
+            Action::Recent if open > 0 => vec![],
+            Action::Recent => vec![ids[last]],
+            Action::All if open == n => vec![],
+            Action::All => ids,
+            Action::Next => vec![ids[(last + 1) % n]],
+            Action::Previous => vec![ids[(last + n - 1) % n]],
+            Action::Pick(h) if self.parked(h) => vec![h],
+            Action::Pick(h) if self.contains(h) => self
+                .entries
+                .iter()
+                .filter(|e| !e.hidden && e.hwnd != h)
+                .map(|e| e.hwnd)
+                .collect(),
+            Action::Activate(h) if self.contains(h) => vec![h],
+            _ => return None,
+        })
+    }
+}
+
+impl WindowManager {
+    pub(crate) fn retire_pad(&mut self, h: isize) {
+        if self.scratchpad.parked(h) {
+            let mut hidden = crate::HIDDEN_HWNDS.lock();
+            let n = hidden.len();
+            hidden.retain(|&item| item != h);
+            if hidden.len() != n {
+                crate::cloaked::record(&hidden);
+            }
+        }
+        self.scratchpad.forget(h);
+        self.forget_minimized_window(h);
+    }
+
+    pub(crate) fn hide_pad_member(&mut self, h: isize) -> color_eyre::Result<()> {
+        let Some(e) = self.scratchpad.get(h) else {
+            return Ok(());
+        };
+        if e.hidden || !e.live() {
+            return Ok(());
+        }
+        let ws = self.focused_workspace_mut()?;
+        if !ws.floating_windows().iter().any(|w| w.hwnd == h) {
+            return Ok(());
+        }
+        let keep = ws.focused_floating_window().map(|w| w.hwnd);
+        let win = Window::from(h);
+        if !win.try_hide(true) {
+            // Keep a failed hide managed. An existing entry can be retried.
+            return Ok(());
+        }
+        ws.remove_window(h)?;
+        ws.minimized_origins.remove(&h);
+        let idx = ws
+            .floating_windows()
+            .iter()
+            .position(|w| Some(w.hwnd) == keep)
+            .unwrap_or_else(|| ws.floating_windows().len().saturating_sub(1));
+        ws.floating_windows.focus(idx);
+        if ws.floating_windows().is_empty() {
+            ws.layer = WorkspaceLayer::Tiling;
+        }
+        self.scratchpad.mark(h, true);
+        Ok(())
+    }
+
+    pub(crate) fn park_scratchpad(&mut self, refocus: bool) -> color_eyre::Result<()> {
+        if self.scratchpad.entries.is_empty() {
+            return Ok(());
+        }
+        let had_focus = WindowsApi::foreground_window().is_ok_and(|h| self.scratchpad.contains(h));
+        for h in self.scratchpad.handles() {
+            self.hide_pad_member(h)?;
+        }
+        if refocus && had_focus {
+            self.focus_below_pad()?;
+        }
+        Ok(())
+    }
+
+    fn focus_below_pad(&mut self) -> color_eyre::Result<()> {
+        let ws = self.focused_workspace_mut()?;
+        let tile = ws.maximized_window.or_else(|| {
+            ws.monocle_container
+                .as_ref()
+                .or_else(|| ws.focused_container())
+                .and_then(|c| c.focused_window().copied())
+        });
+        let next = ws
+            .focused_floating_window()
+            .copied()
+            .into_iter()
+            .chain(tile)
+            .find(|w| !w.is_miminized() && !w.is_cloaked().unwrap_or(true));
+        if let Some(w) = next {
+            let _ = w.focus(false);
+        } else if WindowsApi::foreground_window().is_ok_and(|h| self.scratchpad.parked(h))
+            && let Ok(desktop) = WindowsApi::desktop_window()
+        {
+            // No managed successor. Never leave keyboard focus on a cloaked member.
+            let _ = WindowsApi::raise_and_focus_window(desktop);
+        }
+        Ok(())
+    }
+
+    fn add_pad(&mut self, h: isize) -> color_eyre::Result<()> {
+        if self.scratchpad.contains(h) || WindowsApi::foreground_window().ok() != Some(h) {
+            return Ok(());
+        }
+        let win = Window::from(h);
+        let pid = win.process_id();
+        if pid == 0
+            || !win.is_visible()
+            || win.is_miminized()
+            || win.is_maximized()
+            || win.is_cloaked().unwrap_or(true)
+            || WindowsApi::has_owner(h)
+        {
+            return Ok(());
+        }
+        let ws = self.focused_workspace_mut()?;
+        let tiled = ws.container_idx_for_window(h).is_some();
+        if ws.monocle_container.is_some()
+            || ws.maximized_window.is_some()
+            || (!tiled && !ws.floating_windows().iter().any(|w| w.hwnd == h))
+        {
+            return Ok(());
+        }
+        if tiled {
+            ws.focus_container_by_window(h)?;
+            if ws.is_scrolling() {
+                ws.remember_tile_position(h);
+            }
+            ws.new_floating_window()?;
+        }
+        self.scratchpad.register(h, pid, tiled);
+        self.hide_pad_member(h)?;
+        if !self.scratchpad.parked(h) {
+            // A failed first park must not convert a tile into a permanent float.
+            if tiled {
+                self.release_pad(h)?;
+            } else {
+                self.scratchpad.forget(h);
+            }
+            return Ok(());
+        }
+        if tiled {
+            // Position once while cloaked. A sole tile would otherwise cover the
+            // entire workspace on recall. Leave existing floats and later resizes alone.
+            let placement = self.window_management_behaviour.floating_layer_placement;
+            if placement.should_center()
+                && let Ok(area) = self.focused_monitor_work_area()
+            {
+                let _place = crate::live_resize::InPlace::new();
+                let _ = Window::from(h).center(&area, placement.should_resize());
+            }
+            self.update_focused_workspace(false, false)?;
+        }
+        self.focus_below_pad()
+    }
+
+    fn release_pad(&mut self, h: isize) -> color_eyre::Result<()> {
+        let Some(e) = self.scratchpad.get(h) else {
+            return Ok(());
+        };
+        if e.hidden || !e.live() || WindowsApi::foreground_window().ok() != Some(h) {
+            return Ok(());
+        }
+        let ws = self.focused_workspace_mut()?;
+        let Some(idx) = ws.floating_windows().iter().position(|w| w.hwnd == h) else {
+            return Ok(());
+        };
+        if e.tiled && ws.tile && ws.monocle_container.is_none() && ws.maximized_window.is_none() {
+            let Some(w) = ws.floating_windows_mut().remove(idx) else {
+                return Ok(());
+            };
+            if !ws.is_scrolling() || !ws.restore_minimized_tile(w) {
+                ws.new_container_for_window(w);
+            }
+            ws.layer = WorkspaceLayer::Tiling;
+            ws.focus_container_by_window(h)?;
+        }
+        self.scratchpad.forget(h);
+        self.forget_minimized_window(h);
+        self.update_focused_workspace(false, false)?;
+        self.sync_float_layer();
+        Ok(())
+    }
+
+    pub(crate) fn run_pad(&mut self, action: Action) -> color_eyre::Result<()> {
+        if self.pan_active || self.workspace_pan.is_some() || self.is_paused {
+            return Ok(());
+        }
+        let ws = self.focused_workspace()?;
+        if ws.monocle_container.is_some() || ws.maximized_window.is_some() {
+            return Ok(());
+        }
+        for e in self.scratchpad.entries.clone() {
+            if !e.live() {
+                self.retire_pad(e.hwnd);
+            }
+        }
+        match action {
+            Action::Add(h) => return self.add_pad(h),
+            Action::Remove(h) => return self.release_pad(h),
+            _ => {}
+        }
+        let Some(wanted) = self.scratchpad.desired(action) else {
+            return Ok(());
+        };
+        if wanted.is_empty() {
+            return self.park_scratchpad(true);
+        }
+        let focus = self
+            .scratchpad
+            .recent
+            .iter()
+            .rev()
+            .copied()
+            .find(|h| wanted.contains(h))
+            .unwrap_or(wanted[0]);
+        for h in self.scratchpad.handles() {
+            if !wanted.contains(&h) {
+                self.hide_pad_member(h)?;
+                if !self.scratchpad.parked(h) {
+                    return Ok(());
+                }
+            }
+        }
+        for h in wanted {
+            if !self.scratchpad.parked(h) {
+                continue;
+            }
+            let w = Window::from(h);
+            if self
+                .monitors()
+                .iter()
+                .any(|m| m.workspaces().iter().any(|ws| ws.contains_window(h)))
+            {
+                continue;
+            }
+            if !w.restore_real(false) {
+                continue;
+            }
+            if w.is_miminized() {
+                WindowsApi::restore_window(h);
+            }
+            if !w.is_visible() {
+                self.retire_pad(h);
+                continue;
+            }
+            let ws = self.focused_workspace_mut()?;
+            ws.floating_windows_mut().push_back(w);
+            self.scratchpad.mark(h, false);
+            crate::windows_api::chromium::observe(h);
+        }
+        let ws = self.focused_workspace_mut()?;
+        if let Some(idx) = ws.floating_windows().iter().position(|w| w.hwnd == focus) {
+            ws.floating_windows.focus(idx);
+            ws.layer = WorkspaceLayer::Floating;
+            self.scratchpad.focused(focus);
+            self.sync_float_layer();
+            let _ = Window::from(focus).focus(false);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn forgetting_the_last_member_falls_back_to_actual_usage() {
+        let mut pad = Scratchpad::default();
+        for h in 1..=4 {
+            pad.register(h, 1, false);
+        }
+        for h in [2, 3, 2, 2, 1] {
+            pad.focused(h);
+        }
+        assert_eq!(pad.handles(), vec![1, 2, 3, 4]);
+        assert_eq!(pad.recent, vec![4, 3, 2, 1]);
+        for h in 1..=4 {
+            pad.mark(h, true);
+        }
+        pad.forget(1);
+        pad.focused(4);
+        assert_eq!(pad.desired(Action::Recent), Some(vec![2]));
+        pad.forget(2);
+        assert_eq!(pad.desired(Action::Recent), Some(vec![3]));
+    }
+    #[test]
+    fn explicit_membership_only() {
+        let mut pad = Scratchpad::default();
+        assert_eq!(pad.desired(Action::Recent), None);
+        pad.register(10, 1, true);
+        pad.register(10, 1, false);
+        pad.mark(20, true);
+        pad.focused(20);
+        assert_eq!(pad.handles(), vec![10]);
+        assert!(pad.get(10).unwrap().tiled);
+        assert_eq!(pad.desired(Action::Pick(20)), None);
+    }
+    #[test]
+    fn cycles_use_stable_slots_and_focus_is_independent() {
+        let mut pad = Scratchpad::default();
+        for i in 1..=3 {
+            pad.register(i, 1, false);
+            pad.mark(i, true);
+        }
+        assert_eq!(pad.desired(Action::Recent), Some(vec![3]));
+        assert_eq!(pad.desired(Action::Next), Some(vec![1]));
+        pad.mark(1, false);
+        pad.focused(1);
+        pad.focused(90);
+        assert_eq!(pad.desired(Action::Recent), Some(vec![]));
+        assert_eq!(pad.desired(Action::Previous), Some(vec![3]));
+        assert_eq!(pad.desired(Action::Pick(2)), Some(vec![2]));
+        assert_eq!(pad.desired(Action::All), Some(vec![1, 2, 3]));
+        pad.mark(2, false);
+        pad.mark(3, false);
+        assert_eq!(pad.desired(Action::All), Some(vec![]));
+        assert_eq!(pad.desired(Action::Pick(2)), Some(vec![1, 3]));
+        pad.forget(1);
+        assert_eq!(pad.handles(), vec![2, 3]);
+        assert_eq!(pad.desired(Action::Recent), Some(vec![]));
+        assert_eq!(pad.desired(Action::Pick(1)), None);
+    }
+}

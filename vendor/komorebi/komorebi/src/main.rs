@@ -382,7 +382,7 @@ fn main() -> eyre::Result<()> {
     tracing::error!("received ctrl-c, restoring all hidden windows and terminating process");
     komorebi::remember_window_mode::flush();
 
-    let state = State::from(&*wm.lock());
+    let state = State::for_restart(&wm.lock());
     std::fs::write(dumped_state, serde_json::to_string_pretty(&state)?)?;
 
     ANIMATION_ENABLED_PER_ANIMATION.lock().clear();

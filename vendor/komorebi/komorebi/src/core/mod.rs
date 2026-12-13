@@ -58,6 +58,12 @@ pub mod asc;
 pub mod config_generation;
 pub mod pathext;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum ScratchpadAction {
+    Add(isize), Remove(isize), Recent, All, Previous, Next, Pick(isize), Activate(isize),
+}
+
 // serde_as must be before derive
 #[serde_with::serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize, Display)]
@@ -167,7 +173,7 @@ pub enum SocketMessage {
     FocusWorkspaceNumber(usize),
     FocusNearestEmptyWorkspace,
     MoveToNearestEmptyWorkspace,
-    MinimizeCoveredFloats(isize, usize, usize),
+    ToggleScratchpad(ScratchpadAction),
     RecoverTiledFocus(isize),
     FocusWorkspaceNumbers(usize),
     FocusMonitorWorkspaceNumber(usize, usize),

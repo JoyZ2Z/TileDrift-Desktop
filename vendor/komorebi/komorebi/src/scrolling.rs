@@ -21,6 +21,7 @@ use crate::core::Sizing;
 use crate::core::WindowHandlingBehaviour;
 use crate::window::Window;
 use crate::windows_api::WindowsApi;
+use crate::workspace::MinimizedOrigin;
 use crate::workspace::Workspace;
 use color_eyre::eyre;
 use komorebi_layouts::scrolling;
@@ -58,13 +59,14 @@ struct MinimizedTile {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ScrollingMinimized {
+pub(crate) struct MinimizedTiles {
     slots: HashMap<isize, MinimizedTile>,
-    // Neither these slots nor their window handles are part of the layout or its IPC state.
+    // Real layout membership is separate from the minimized icon positions
+    // sent to the bar. Only allocate history while at least one tile is away.
     order: Vec<String>,
 }
 
-impl ScrollingMinimized {
+impl MinimizedTiles {
     pub(crate) fn contains(&self, hwnd: isize) -> bool {
         self.slots.contains_key(&hwnd)
     }
@@ -474,8 +476,56 @@ impl Workspace {
         matches!(self.layout, Layout::Default(DefaultLayout::Scrolling))
     }
 
-    pub(crate) fn remember_scrolling_minimize(&mut self, hwnd: isize) {
-        if !self.is_scrolling() {
+    // An in-session restart has no live container for each missing tile.
+    // Rebuild the order from the validated strip slots, without restoring
+    // windows or manufacturing live layout entries.
+    pub(crate) fn rebuild_minimized_slots(&mut self) {
+        if self.minimized_origins.is_empty() || !self.minimized_tiles.slots.is_empty() {
+            return;
+        }
+        let mut tiles: Vec<_> = self
+            .minimized_origins
+            .iter()
+            .filter_map(|(&h, origin)| match origin {
+                MinimizedOrigin::Tiling(i) => Some((*i, h)),
+                MinimizedOrigin::Floating => None,
+            })
+            .collect();
+        if tiles.is_empty() {
+            return;
+        }
+        tiles.sort_unstable();
+        let mut order = Vec::new();
+        let mut next = 0;
+        let mut live = self.containers().iter();
+        let mut slots = HashMap::new();
+        for (index, hwnd) in tiles {
+            while next < index {
+                let Some(container) = live.next() else { break };
+                next += container.windows().len();
+                order.push(container.id.clone());
+            }
+            let id = Container::default().id;
+            order.push(id.clone());
+            slots.insert(
+                hwnd,
+                MinimizedTile {
+                    container: id,
+                    window_index: 0,
+                    column: Vec::new(),
+                    width: None,
+                },
+            );
+            next += 1;
+        }
+        order.extend(live.map(|container| container.id.clone()));
+        self.minimized_tiles = MinimizedTiles { slots, order };
+    }
+
+    pub(crate) fn remember_tile_position(&mut self, hwnd: isize) {
+        // Resolve by stable container identity in every layout, including
+        // when several windows return in a different order.
+        if self.minimized_tiles.contains(hwnd) {
             return;
         }
         let Some(container) = self
@@ -486,29 +536,28 @@ impl Workspace {
         };
         let id = container.id.clone();
         let window_index = container.idx_for_window(hwnd).unwrap_or_default();
-        let live = self.scrolling_ids();
-        self.scrolling_minimized.reconcile_order(&live);
-        let mut column = self
-            .scrolling
-            .as_ref()
-            .and_then(|space| space.column_of(&id))
-            .unwrap_or_else(|| vec![id.clone()]);
-        // A sibling minimized earlier may already be absent from the real column.
-        for slot in self.scrolling_minimized.slots.values() {
-            if slot.column.contains(&id) {
-                column.extend(
-                    slot.column
-                        .iter()
-                        .filter(|member| !live.contains(member))
-                        .cloned(),
-                );
+        let live = self.container_ids();
+        self.minimized_tiles.reconcile_order(&live);
+        let mut column = Vec::new();
+        let mut width = None;
+        if self.is_scrolling()
+            && let Some(space) = self.scrolling.as_ref()
+        {
+            column = space.column_of(&id).unwrap_or_else(|| vec![id.clone()]);
+            // Earlier minimizes may already have detached a column sibling.
+            for slot in self.minimized_tiles.slots.values() {
+                if slot.column.contains(&id) {
+                    column.extend(
+                        slot.column
+                            .iter()
+                            .filter(|member| !live.contains(member))
+                            .cloned(),
+                    );
+                }
             }
+            width = space.column_record(&id);
         }
-        let width = self
-            .scrolling
-            .as_ref()
-            .and_then(|space| space.column_record(&id));
-        self.scrolling_minimized.slots.insert(
+        self.minimized_tiles.slots.insert(
             hwnd,
             MinimizedTile {
                 container: id,
@@ -519,16 +568,16 @@ impl Workspace {
         );
     }
 
-    pub(crate) fn restore_scrolling_minimized(&mut self, window: Window) -> bool {
-        if !self.scrolling_minimized.contains(window.hwnd) || !self.is_scrolling() {
+    pub(crate) fn restore_minimized_tile(&mut self, window: Window) -> bool {
+        if !self.minimized_tiles.contains(window.hwnd) || self.contains_window(window.hwnd) {
             return false;
         }
-        let live = self.scrolling_ids();
-        self.scrolling_minimized.reconcile_order(&live);
-        let Some(slot) = self.scrolling_minimized.slots.remove(&window.hwnd) else {
+        let live = self.container_ids();
+        self.minimized_tiles.reconcile_order(&live);
+        let Some(slot) = self.minimized_tiles.slots.remove(&window.hwnd) else {
             return false;
         };
-        let order = &self.scrolling_minimized.order;
+        let order = &self.minimized_tiles.order;
         let at = order
             .iter()
             .position(|id| id == &slot.container)
@@ -561,20 +610,25 @@ impl Workspace {
                         .find(|id| slot.column.contains(id) && live.contains(id))
                         .map(|id| (id, true))
                 });
-            let join = sibling.and_then(|(sibling, after_sibling)| {
-                let column = self.scrolling.as_ref()?.column_of(sibling)?;
-                let tile_index =
-                    column.iter().position(|id| id == sibling)? + usize::from(after_sibling);
-                insertion = locate(sibling)? + usize::from(after_sibling);
-                Some((sibling.clone(), tile_index))
-            });
+            let join =
+                sibling
+                    .filter(|_| self.is_scrolling())
+                    .and_then(|(sibling, after_sibling)| {
+                        let column = self.scrolling.as_ref()?.column_of(sibling)?;
+                        let tile_index = column.iter().position(|id| id == sibling)?
+                            + usize::from(after_sibling);
+                        insertion = locate(sibling)? + usize::from(after_sibling);
+                        Some((sibling.clone(), tile_index))
+                    });
 
             let id = slot.container;
             let mut container = Container::default();
             container.id.clone_from(&id);
             container.add_window(window);
             let actual = self.insert_container_at_idx(insertion, container);
-            if let Some(space) = &mut self.scrolling {
+            if self.is_scrolling()
+                && let Some(space) = &mut self.scrolling
+            {
                 if let Some((sibling, index)) = join.filter(|_| actual == insertion) {
                     space.restore_tile(&sibling, id, index);
                 } else if let Some(width) = slot.width {
@@ -582,13 +636,13 @@ impl Workspace {
                 }
             }
         }
-        if self.scrolling_minimized.slots.is_empty() {
-            self.scrolling_minimized.order.clear();
+        if self.minimized_tiles.slots.is_empty() {
+            self.minimized_tiles.order.clear();
         }
         true
     }
 
-    fn scrolling_ids(&self) -> Vec<String> {
+    fn container_ids(&self) -> Vec<String> {
         self.containers()
             .iter()
             .map(|container| container.id.clone())
@@ -620,7 +674,7 @@ impl Workspace {
     /// Make the space match the containers, and the focus, as they are now.
     fn sync_scrolling(&mut self, viewport: komorebi_scrolling::Viewport) {
         let options = scrolling_options(self.effective_layout_options());
-        let ids = self.scrolling_ids();
+        let ids = self.container_ids();
         let focused = self
             .focused_container()
             .map(|container| container.id.clone());
@@ -652,7 +706,7 @@ impl Workspace {
     /// going to be told about directly. The space has to know what there is before it is told
     /// what goes.
     pub(crate) fn sync_scrolling_containers(&mut self) {
-        let ids = self.scrolling_ids();
+        let ids = self.container_ids();
         let focused = self
             .focused_container()
             .map(|container| container.id.clone());
@@ -761,7 +815,7 @@ impl Workspace {
         // the strip may not have heard about everything that happened since the last layout, so
         // this goes by a copy of it that has
         let mut probe = self.scrolling.clone()?;
-        let ids = self.scrolling_ids();
+        let ids = self.container_ids();
         let focused = self
             .focused_container()
             .map(|container| container.id.clone());
@@ -1108,6 +1162,18 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn resize_reaches_strip_end(&mut self) -> bool {
+        if !self.is_scrolling() {
+            return false;
+        }
+        let Some(space) = self.scrolling.as_mut() else {
+            return false;
+        };
+        let old = space.view_offset();
+        space.pan_within_view(0.);
+        (space.view_offset() - old).abs() > 0.5
+    }
+
     pub(crate) fn pan_scrolling_within_view(&mut self, dx: f64) {
         if let Some(space) = self.scrolling.as_mut() {
             space.pan_within_view(dx);
@@ -1305,8 +1371,132 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn validated_restart_rebuilds_hidden_slots_without_restoring_floats_as_tiles() {
+        let mut ws = workspace(2, 2);
+        ws.layout = Layout::Default(DefaultLayout::BSP);
+        ws.minimized_origins.insert(5, MinimizedOrigin::Floating);
+        ws.minimized_origins.insert(3, MinimizedOrigin::Tiling(0));
+        ws.minimized_origins.insert(4, MinimizedOrigin::Tiling(2));
+        ws.rebuild_minimized_slots();
+        assert_eq!(hwnds(&ws), [1, 2]);
+        assert!(!ws.restore_minimized_tile(Window::from(5)));
+        restore_or_place(&mut ws, 4);
+        restore_or_place(&mut ws, 3);
+        assert_eq!(hwnds(&ws), [3, 1, 4, 2]);
+    }
+
+    const OTHER_LAYOUTS: [DefaultLayout; 8] = [
+        DefaultLayout::VerticalStack,
+        DefaultLayout::RightMainVerticalStack,
+        DefaultLayout::HorizontalStack,
+        DefaultLayout::UltrawideVerticalStack,
+        DefaultLayout::BSP,
+        DefaultLayout::Rows,
+        DefaultLayout::Columns,
+        DefaultLayout::Grid,
+    ];
+
+    fn detach_tile(ws: &mut Workspace, hwnd: isize) {
+        ws.focus_container(ws.container_idx_for_window(hwnd).unwrap());
+        ws.remember_minimized_window(hwnd);
+        ws.remove_window(hwnd).unwrap();
+    }
+
+    fn restore_or_place(ws: &mut Workspace, hwnd: isize) {
+        let window = Window::from(hwnd);
+        if !ws.restore_minimized_tile(window) {
+            ws.new_container_for_window(window);
+        }
+        ws.minimized_origins.remove(&hwnd);
+    }
+
+    #[test]
+    fn minimized_main_and_secondary_tiles_restore_after_focus_changes() {
+        for layout in OTHER_LAYOUTS {
+            for h in 1..=4 {
+                let mut ws = workspace(2, 4);
+                ws.layout = Layout::Default(layout);
+                let old = ws.container_ids();
+                detach_tile(&mut ws, h);
+                ws.focus_container(2);
+                restore_or_place(&mut ws, h);
+                assert_eq!(hwnds(&ws), [1, 2, 3, 4], "{layout:?} restored {h}");
+                assert_eq!(ws.container_ids(), old);
+                assert_eq!(ws.focused_container_idx(), (h - 1) as usize);
+                assert!(!ws.restore_minimized_tile(Window::from(h)));
+            }
+        }
+    }
+
+    #[test]
+    fn all_tiles_minimized_restore_in_any_order() {
+        for layout in OTHER_LAYOUTS {
+            for order in [[4, 1, 3, 2], [2, 1, 4, 3], [1, 2, 3, 4]] {
+                let mut ws = workspace(2, 4);
+                ws.layout = Layout::Default(layout);
+                for h in [3, 1, 2, 4] {
+                    detach_tile(&mut ws, h);
+                }
+                for h in order {
+                    restore_or_place(&mut ws, h);
+                }
+                assert_eq!(hwnds(&ws), [1, 2, 3, 4], "{layout:?}");
+                assert!(ws.minimized_tiles.order.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn restored_tiles_follow_surviving_neighbours_and_do_not_displace_new_windows() {
+        let mut ws = workspace(2, 4);
+        ws.layout = Layout::Default(DefaultLayout::VerticalStack);
+        detach_tile(&mut ws, 2);
+        ws.remove_container_by_idx(0);
+        let mut new = Container::default();
+        new.add_window(Window::from(5));
+        ws.insert_container_at_idx(2, new);
+        restore_or_place(&mut ws, 2);
+        assert_eq!(hwnds(&ws), [2, 3, 4, 5]);
+        assert!(!ws.restore_minimized_tile(Window::from(6)));
+    }
+
+    #[test]
+    fn restored_tile_rejoins_the_same_stack_without_creating_a_column() {
+        let mut ws = workspace(2, 3);
+        ws.layout = Layout::Default(DefaultLayout::VerticalStack);
+        let original = ws.container_ids();
+        ws.containers_mut()[1].windows_mut()[0] = Window::from(-442001);
+        ws.containers_mut()[1]
+            .windows_mut()
+            .push_back(Window::from(-44));
+        ws.remember_minimized_window(-44);
+        ws.containers_mut()[1].windows_mut().pop_back();
+        ws.focus_container(2);
+        restore_or_place(&mut ws, -44);
+        assert_eq!(ws.container_ids(), original);
+        assert_eq!(hwnds(&ws), [1, -44, 3]);
+        assert_eq!(ws.containers()[1].windows().len(), 2);
+        crate::HIDDEN_HWNDS.lock().retain(|h| *h != -442001);
+    }
+
+    #[test]
+    fn switching_layout_while_minimized_keeps_order_without_using_stale_column_data() {
+        let mut ws = workspace(2, 3);
+        ws.layout_scrolling(&AREA, 0);
+        detach_tile(&mut ws, 1);
+        ws.layout = Layout::Default(DefaultLayout::Rows);
+        restore_or_place(&mut ws, 1);
+        assert_eq!(hwnds(&ws), [1, 2, 3]);
+        detach_tile(&mut ws, 2);
+        ws.layout = Layout::Default(DefaultLayout::Scrolling);
+        restore_or_place(&mut ws, 2);
+        ws.layout_scrolling(&AREA, 0);
+        assert_eq!(hwnds(&ws), [1, 2, 3]);
+    }
+
     fn minimize_tile(workspace: &mut Workspace, hwnd: isize) {
-        workspace.remember_scrolling_minimize(hwnd);
+        workspace.remember_tile_position(hwnd);
         let index = workspace.container_idx_for_window(hwnd).unwrap();
         let container = workspace.remove_container_by_idx(index).unwrap();
         assert!(workspace.focus_after_scrolling_removal(&container.id));
@@ -1324,9 +1514,9 @@ mod tests {
 
             for hwnd in order {
                 workspace.focus_container(1);
-                assert!(workspace.restore_scrolling_minimized(Window::from(hwnd)));
+                assert!(workspace.restore_minimized_tile(Window::from(hwnd)));
                 workspace.layout_scrolling(&AREA, 0);
-                assert!(!workspace.restore_scrolling_minimized(Window::from(hwnd)));
+                assert!(!workspace.restore_minimized_tile(Window::from(hwnd)));
             }
             assert_eq!(hwnds(&workspace), [1, 2, 3, 4]);
         }
@@ -1345,7 +1535,7 @@ mod tests {
             minimize_tile(&mut workspace, 2);
 
             for hwnd in order {
-                assert!(workspace.restore_scrolling_minimized(Window::from(hwnd)));
+                assert!(workspace.restore_minimized_tile(Window::from(hwnd)));
                 workspace.layout_scrolling(&AREA, 0);
             }
             let space = workspace.scrolling.as_ref().unwrap();
@@ -1364,9 +1554,9 @@ mod tests {
         workspace.layout_scrolling(&AREA, 0);
         minimize_tile(&mut workspace, 2);
         let mut other = workspace_from(2, 4, 2);
-        assert!(!other.restore_scrolling_minimized(Window::from(2)));
-        workspace.scrolling_minimized.forget(2);
-        assert!(!workspace.restore_scrolling_minimized(Window::from(2)));
+        assert!(!other.restore_minimized_tile(Window::from(2)));
+        workspace.minimized_tiles.forget(2);
+        assert!(!workspace.restore_minimized_tile(Window::from(2)));
         assert_eq!(hwnds(&workspace), [1, 3]);
     }
 
@@ -1450,6 +1640,50 @@ mod tests {
         assert_eq!(right.left, AREA.left + AREA.right - PARKED_VISIBLE_PIXELS);
 
         assert_eq!(parked(rect, Visibility::Visible, &AREA), rect);
+    }
+
+    #[test]
+    fn shrinking_second_column_during_drag_cannot_uncover_the_start_of_the_strip() {
+        let mut ws = workspace(2, 6);
+        ws.focus_container(1);
+        let before = ws.layout_scrolling(&AREA, 0);
+        ws.resize_scrolling_column(OperationDirection::Left, Sizing::Decrease, 532);
+        assert!(ws.resize_reaches_strip_end());
+        let _step = crate::live_resize::Snapping::new(true);
+        let frame = ws.layout_scrolling(&AREA, 0);
+        assert_eq!(frame[0].rect.left, AREA.left);
+        assert_eq!(frame[1].rect.left, before[1].rect.left);
+        assert_eq!(frame[1].rect.right, before[1].rect.right - 266);
+        assert_eq!(frame[2].rect.left, before[2].rect.left - 266);
+        for (i, (a, b)) in before.iter().zip(frame.iter()).enumerate() {
+            if i != 1 {
+                assert_eq!(a.rect.right, b.rect.right);
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_does_not_leave_space_outside_the_strip_or_resize_neighbours() {
+        for (idx, direction) in [
+            (0, OperationDirection::Left),
+            (1, OperationDirection::Left),
+            (5, OperationDirection::Right),
+        ] {
+            let mut ws = workspace(2, 6);
+            ws.focus_container(idx);
+            let before = ws.layout_scrolling(&AREA, 0);
+            ws.resize_scrolling_column(direction, Sizing::Decrease, 532);
+            ws.pan_scrolling_within_view(0.0);
+            let after = ws.layout_scrolling(&AREA, 0);
+            for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+                assert_eq!(b.rect.right, a.rect.right - if i == idx { 266 } else { 0 });
+            }
+            assert!(after[0].rect.left <= AREA.left, "left gap: {after:?}");
+            assert!(
+                after[5].rect.left + after[5].rect.right >= AREA.left + AREA.right,
+                "right gap: {after:?}"
+            );
+        }
     }
 
     #[test]

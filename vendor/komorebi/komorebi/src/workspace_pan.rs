@@ -598,10 +598,6 @@ impl WindowManager {
                     .chain(&pan.parked_outgoing)
                     .map(|&(hwnd, _)| hwnd),
             );
-            // Preserve the old hotkey behavior, but only once the change is committed.
-            if let Err(error) = self.minimize_floats_before_switch(pan.target) {
-                tracing::warn!("could not minimize an outgoing floating window: {error}");
-            }
         }
         let (hidden, visible) = if commit {
             (&pan.outgoing, &pan.incoming)
@@ -655,6 +651,9 @@ impl WindowManager {
         } else {
             Ok(())
         };
+        if !commit {
+            self.sync_float_layer();
+        }
         // Converge client painting with the final hit-test geometry once at rest.
         for &(hwnd, _) in visible {
             WindowsApi::invalidate_window_surface(hwnd);

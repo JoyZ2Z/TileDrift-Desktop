@@ -18,83 +18,57 @@ use windows::Win32::System::Com::CoInitializeEx;
 use windows::Win32::System::Com::CoUninitialize;
 use windows_core::Interface;
 
-struct ComInit();
-
-impl ComInit {
-    pub fn new() -> Self {
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
-        }
-        Self()
-    }
-}
-
+// A shell restart or a pre-existing apartment must not unwind through the C ABI.
+// Only balance a successful CoInitializeEx (including S_FALSE).
+struct ComInit(bool);
 impl Drop for ComInit {
     fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
+        if self.0 {
+            unsafe { CoUninitialize() }
         }
     }
 }
-
 thread_local! {
-    static COM_INIT: ComInit = ComInit::new();
+    static COM_INIT: ComInit = ComInit(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
 }
 
-fn get_iservice_provider() -> IServiceProvider {
-    COM_INIT.with(|_| unsafe { CoCreateInstance(&CLSID_ImmersiveShell, None, CLSCTX_ALL).unwrap() })
-}
-
-fn get_iapplication_view_collection(provider: &IServiceProvider) -> IApplicationViewCollection {
+fn change_cloak(hwnd: HWND, cloak_type: u32, flags: i32) -> windows_core::Result<()> {
     COM_INIT.with(|_| {
-        let mut obj = std::ptr::null_mut::<c_void>();
+        // SAFETY: QueryService returns an owned reference for this IID on success.
         unsafe {
+            let provider: IServiceProvider =
+                CoCreateInstance(&CLSID_ImmersiveShell, None, CLSCTX_ALL)?;
+            let mut obj = std::ptr::null_mut::<c_void>();
             provider
                 .query_service(
                     &IApplicationViewCollection::IID,
                     &IApplicationViewCollection::IID,
                     &mut obj,
                 )
-                .unwrap();
+                .ok()?;
+            if obj.is_null() {
+                return Err(windows::Win32::Foundation::E_POINTER.into());
+            }
+            let collection = IApplicationViewCollection::from_raw(obj);
+            let mut view = None;
+            collection.get_view_for_hwnd(hwnd, &mut view).ok()?;
+            let view = view.ok_or(windows::Win32::Foundation::E_POINTER)?;
+            view.set_cloak(cloak_type, flags).ok()
         }
-
-        assert!(!obj.is_null());
-
-        unsafe { IApplicationViewCollection::from_raw(obj) }
     })
+}
+
+pub(crate) fn try_set_cloak(hwnd: HWND, cloak_type: u32, flags: i32) -> bool {
+    match change_cloak(hwnd, cloak_type, flags) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(?hwnd, flags, %err, "shell rejected cloak change");
+            false
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn SetCloak(hwnd: HWND, cloak_type: u32, flags: i32) {
-    COM_INIT.with(|_| {
-        let provider = get_iservice_provider();
-        let view_collection = get_iapplication_view_collection(&provider);
-        let mut view = None;
-        unsafe {
-            if view_collection.get_view_for_hwnd(hwnd, &mut view).is_err() {
-                tracing::error!(
-                    "could not get view for hwnd {} due to os error: {}",
-                    hwnd.0 as isize,
-                    std::io::Error::last_os_error()
-                );
-            }
-        };
-
-        view.map_or_else(
-            || {
-                tracing::error!("no view was found for {}", hwnd.0 as isize);
-            },
-            |view| {
-                unsafe {
-                    if view.set_cloak(cloak_type, flags).is_err() {
-                        tracing::error!(
-                            "could not change the cloaking status for hwnd {} due to os error: {}",
-                            hwnd.0 as isize,
-                            std::io::Error::last_os_error()
-                        );
-                    }
-                };
-            },
-        );
-    });
+    try_set_cloak(hwnd, cloak_type, flags);
 }

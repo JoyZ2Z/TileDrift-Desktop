@@ -217,7 +217,7 @@ impl WindowManager {
         // A delayed request from the bar must never interrupt a gesture or switcher.
         if matches!(
             message,
-            SocketMessage::MinimizeCoveredFloats(..) | SocketMessage::RecoverTiledFocus(_)
+            SocketMessage::RecoverTiledFocus(_) | SocketMessage::ToggleScratchpad(_)
         ) && (self.is_paused || self.workspace_pan.is_some() || self.switcher_active)
         {
             return Ok(());
@@ -1286,15 +1286,11 @@ impl WindowManager {
                     }
                 }
             }
-            SocketMessage::MinimizeCoveredFloats(hwnd, monitor, workspace) => {
-                if self.focused_monitor_idx() == monitor
-                    && self.focused_workspace_idx()? == workspace
-                {
-                    crate::floating_occlusion::minimize_covered(self.focused_workspace()?, hwnd);
-                }
+            SocketMessage::ToggleScratchpad(target) => {
+                self.run_pad(target)?;
             }
             SocketMessage::RecoverTiledFocus(hwnd) => {
-                crate::floating_occlusion::recover_focus(self.focused_workspace()?, hwnd);
+                crate::focus_recovery::recover_focus(self.focused_workspace()?, hwnd);
             }
             SocketMessage::FocusWorkspaceNumbers(workspace_idx) => {
                 // This is to ensure that even on an empty workspace on a secondary monitor, the
@@ -1403,32 +1399,11 @@ impl WindowManager {
                                 window.hide();
                             }
                         } else {
-                            let focused_container_idx = workspace.focused_container_idx();
-                            for (i, container) in workspace.containers_mut().iter_mut().enumerate()
-                            {
-                                if let Some(window) = container.focused_window() {
-                                    if i == focused_container_idx {
-                                        to_focus = Some(*window);
-                                    }
-                                    window.raise()?;
-                                }
-                            }
-
-                            let mut window_idx_pairs = workspace
-                                .floating_windows_mut()
-                                .make_contiguous()
-                                .iter()
-                                .collect::<Vec<_>>();
-
-                            // Sort by window area
-                            window_idx_pairs.sort_by_key(|w| {
-                                let rect = WindowsApi::window_rect(w.hwnd).unwrap_or_default();
-                                rect.right * rect.bottom
-                            });
-
-                            for window in window_idx_pairs {
-                                window.lower()?;
-                            }
+                            // Switching keyboard focus must not bury all floats or
+                            // raise the inactive scrolling columns above them.
+                            to_focus = workspace
+                                .focused_container()
+                                .and_then(|c| c.focused_window().copied());
                         }
                     }
                 };
@@ -2351,29 +2326,6 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
         stackbar_manager::send_notification();
 
         tracing::info!("processed");
-        Ok(())
-    }
-
-    pub(crate) fn minimize_floats_before_switch(&mut self, target: usize) -> eyre::Result<()> {
-        if self.monitors().len() != 1 || self.focused_workspace_idx()? == target {
-            return Ok(());
-        }
-        let workspace = self.focused_workspace_mut()?;
-        let floating: Vec<_> = workspace.floating_windows().iter().copied().collect();
-        for window in floating {
-            if window.is_visible()
-                && !window.is_miminized()
-                && window.is_cloaked().is_ok_and(|cloaked| !cloaked)
-                && WindowsApi::minimize_without_activating(window.hwnd)
-            {
-                // Detach before Windows reports minimize on the next workspace.
-                workspace.remember_minimized_window(window.hwnd);
-                workspace.remove_window(window.hwnd)?;
-            }
-        }
-        if workspace.floating_windows().is_empty() {
-            workspace.layer = WorkspaceLayer::Tiling;
-        }
         Ok(())
     }
 }
