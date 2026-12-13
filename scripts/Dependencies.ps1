@@ -103,14 +103,9 @@ function Install-YasbRuntime {
     $patchDirectory = Join-Path $PSScriptRoot '../patches/yasb'
     $PythonExe = Get-YasbPython $Cache $PythonExe
     $sourceArgs = @("$Cache/yasb-src.zip")
-    try {
-        $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
-        Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
-    } catch {
-        if (!$Msi) { throw }
-        Write-Warning 'Verified sources unavailable. Using the MSI with discrete workspace animations and without deferred widget imports.'
-        $sourceArgs = @()
-    }
+    # Both builds need the same verified appbar source for fullscreen transitions.
+    $sha = '6c57d5f04035bdf2ca7da714ce5ff43fac276882'
+    Get-VerifiedDownload "https://codeload.github.com/amnweb/yasb/zip/$sha" "$Cache/yasb-src.zip" 'BC8CDAEBFE00C8C8D66593124BF3E3B61BB21B7C6A7D1B78B8E367CD9CA6B8DF'
     if ($Msi) {
         $msiPath = (Resolve-Path -LiteralPath $Msi).Path
         if ((Get-FileHash -LiteralPath $msiPath).Hash -ne 'A867DBEA66508974F16EDC10636FEA8C2F7E6DD96C54BD2A87AD6341896B1119') {

@@ -262,6 +262,7 @@ impl WindowManager {
         if can_apply {
             if at_startup {
                 state.recover_minimized();
+                self.resume_pad(&state);
             }
             tracing::info!(
                 "applying state from {}",
@@ -270,6 +271,7 @@ impl WindowManager {
 
             let offset = self.work_area_offset;
             let mouse_follows_focus = self.mouse_follows_focus;
+            let parked = self.scratchpad.handles();
             for (monitor_idx, monitor) in self.monitors_mut().iter_mut().enumerate() {
                 let mut focused_workspace = 0;
                 if let Some(state_monitor) = state.monitors.elements().get(monitor_idx) {
@@ -282,14 +284,15 @@ impl WindowManager {
                             .flat_map(|workspace| workspace.containers())
                             .flat_map(|container| container.windows())
                             .filter(|window| {
-                                !state.monitors.elements().iter().any(|saved_monitor| {
-                                    saved_monitor.workspaces().iter().any(|workspace| {
-                                        workspace.contains_window(window.hwnd)
-                                            || workspace
-                                                .minimized_origins
-                                                .contains_key(&window.hwnd)
+                                !parked.contains(&window.hwnd)
+                                    && !state.monitors.elements().iter().any(|saved_monitor| {
+                                        saved_monitor.workspaces().iter().any(|workspace| {
+                                            workspace.contains_window(window.hwnd)
+                                                || workspace
+                                                    .minimized_origins
+                                                    .contains_key(&window.hwnd)
+                                        })
                                     })
-                                })
                             })
                             .copied()
                             .collect::<Vec<_>>()
@@ -3161,7 +3164,7 @@ impl WindowManager {
         }
 
         if is_floating_window && !force_float && self.scratchpad.contains(hwnd) {
-            self.scratchpad.forget(hwnd);
+            self.scratchpad.manual_remove(hwnd);
             self.forget_minimized_window(hwnd);
         }
         self.update_focused_workspace(is_floating_window, true)
@@ -4189,7 +4192,7 @@ fn workspace_transition_plan(
     let leaving = monitor.focused_workspace()?;
     let entering = monitor.workspaces().get(idx)?;
 
-    if leaving.maximized_window.is_some() || entering.maximized_window.is_some() {
+    if leaving.protected_surface(monitor.size) || entering.protected_surface(monitor.size) {
         return None;
     }
 

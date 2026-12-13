@@ -632,6 +632,9 @@ pub struct StaticConfig {
     /// Individual window force-manage rules
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manage_rules: Option<Vec<MatchingRule>>,
+    /// Eligible main windows that open as visible Scratchpad members.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratchpad_rules: Option<Vec<MatchingRule>>,
     /// Identify applications which should be managed as floating windows
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floating_applications: Option<Vec<MatchingRule>>,
@@ -943,6 +946,7 @@ impl From<&WindowManager> for StaticConfig {
             ignore_rules: None,
             floating_applications: None,
             manage_rules: None,
+            scratchpad_rules: None,
             border_overflow_applications: None,
             tray_and_multi_window_applications: None,
             layered_applications: None,
@@ -1149,6 +1153,10 @@ impl StaticConfig {
         let mut slow_application_identifiers = SLOW_APPLICATION_IDENTIFIERS.lock();
         let mut floating_applications = FLOATING_APPLICATIONS.lock();
         let mut configured_floating = Vec::new();
+        let mut pad_rules = Vec::new();
+        if let Some(rules) = &mut self.scratchpad_rules {
+            populate_rules(rules, &mut pad_rules, &mut regex_identifiers)?;
+        }
         let mut no_titlebar_applications = NO_TITLEBAR.lock();
 
         if let Some(rules) = &mut self.ignore_rules {
@@ -1291,6 +1299,7 @@ impl StaticConfig {
             }
         }
         *floating_applications = configured_floating;
+        *crate::scratchpad::RULES.lock() = pad_rules;
 
         if let Some(behaviour) = self.window_handling_behaviour {
             WINDOW_HANDLING_BEHAVIOUR.store(behaviour);

@@ -35,11 +35,19 @@ function Register-PortableStartupTask([string] $Name, $Action) {
     Register-ScheduledTask -TaskPath '\' -TaskName $Name -Action $Action -Trigger $trigger -Principal $principal -Settings $settings
 }
 
+function Get-DesktopCoreIdentity([string] $Root) {
+    [ordered]@{
+        Contract = 'scratchpad-fullscreen-v1'
+        Komorebi = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebi.exe" -Algorithm SHA256).Hash
+        Yasb = (Get-FileHash -LiteralPath "$Root/yasb/app/lib/library.zip" -Algorithm SHA256).Hash
+    }
+}
+
 function Assert-DesktopPayload {
     param([string] $Root, [switch] $ProfilesOnly, [switch] $Restoring)
     $required = @(
         'runtime/AltResize.ahk','runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1','runtime/FocusScrollingColumn.ps1',
-        'scripts/Native.ps1','profiles/komorebi/komorebi.json','profiles/komorebi/whkdrc',
+        'scripts/Native.ps1','profiles/komorebi/komorebi.json','profiles/komorebi/whkdrc','profiles/komorebi/schema.json',
         'profiles/komorebi/save-komorebi-window-modes.ps1','profiles/komorebi/applications.json',
         'profiles/windows-touchpad.json','profiles/yasb/config.yaml','profiles/yasb/themes/cosmic.qml',
         'profiles/yasb/layouts/cosmic-top.qml','profiles/yasb/shared/CosmicButton.qml','profiles/yasb/shared/CosmicIconMotion.qml',
@@ -48,7 +56,7 @@ function Assert-DesktopPayload {
         'profiles/yasb/widgets/Taskbar/TaskbarPreview.qml'
     )
     if (!$ProfilesOnly) {
-        $required += @('yasb/app/yasb.exe','yasb/app/lib/library.zip')
+        $required += @('yasb/app/yasb.exe','yasb/app/lib/library.zip','runtime/desktop-core.json')
         foreach ($name in 'KomorebiStartup','komorebi','komorebic','komorebic-no-console','whkd','KomorebiTouchpadPan',
             'komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action') {
             $required += "runtime/bin/$name.exe"
@@ -68,10 +76,28 @@ function Assert-DesktopPayload {
         !$file -or $file.PSIsContainer -or !$file.Length
     })
     if ($missing.Count) { throw "Incomplete desktop payload. Missing or empty files: $($missing -join ', ')" }
-    $null = Get-Content -LiteralPath "$Root/profiles/komorebi/komorebi.json" -Raw | ConvertFrom-Json -AsHashtable
+    $config = Get-Content -LiteralPath "$Root/profiles/komorebi/komorebi.json" -Raw | ConvertFrom-Json -AsHashtable
+    $schema = Get-Content -LiteralPath "$Root/profiles/komorebi/schema.json" -Raw | ConvertFrom-Json -AsHashtable
+    if (!$schema.properties.scratchpad_rules -or $config.scratchpad_rules -isnot [array]) {
+        throw 'Expected the desktop schema and a scratchpad_rules array. Use [] to disable automatic membership.'
+    }
+    foreach ($rule in $config.scratchpad_rules) {
+        if ($null -eq $rule -or $rule.Count -eq 0) { throw 'Empty Scratchpad rule' }
+        foreach ($item in $rule) {
+            if ($item -isnot [Collections.IDictionary] -or !$item.kind -or !$item.id) { throw 'Invalid Scratchpad rule' }
+        }
+    }
     if (!$ProfilesOnly) {
+        $expected = Get-Content -LiteralPath "$Root/runtime/desktop-core.json" -Raw | ConvertFrom-Json -AsHashtable
+        $actual = Get-DesktopCoreIdentity $Root
+        foreach ($key in $actual.Keys) {
+            if ($expected[$key] -ne $actual[$key]) { throw "Desktop build mismatch ($key). Restore matching files or reinstall to a new directory." }
+        }
         $zip = [IO.Compression.ZipFile]::OpenRead("$Root/yasb/app/lib/library.zip")
         try {
+            foreach ($module in 'appbar','window') {
+                if (!$zip.GetEntry("core/bar/$module.pyc")) { throw "Missing YASB bar module $module" }
+            }
             foreach ($module in 'komorebi/event_listener','komorebi/workspaces','systray/model') {
                 if (!$zip.GetEntry("core/services/$module.pyc")) { throw "Missing YASB module $module" }
             }

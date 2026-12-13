@@ -8,6 +8,8 @@ New-Item -ItemType Directory -Path $check | Out-Null
 try {
     $config = Join-Path $check 'komorebi.json'
     Copy-Item -LiteralPath "$Root/profiles/komorebi/komorebi.json" -Destination $config
+    $rules = (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json -AsHashtable).scratchpad_rules
+    $saved = ConvertTo-Json -InputObject $rules -Depth 20 -Compress
     $helper = Join-Path $Root 'profiles/komorebi/save-komorebi-window-modes.ps1'
     $probe = 'ModeTest' + [guid]::NewGuid().ToString('N') + '.exe'
     foreach ($tiled in $true,$false) {
@@ -15,7 +17,8 @@ try {
             & "$PSHOME/pwsh.exe" -NonInteractive -NoLogo -NoProfile -WindowStyle Hidden -File $helper -ConfigPath $config
         if ($LASTEXITCODE) { throw 'Mode helper failed' }
         $content = Get-Content -Raw -LiteralPath $config
-        $null = $content | ConvertFrom-Json -AsHashtable
+        $roundtrip = ($content | ConvertFrom-Json -AsHashtable).scratchpad_rules
+        if ((ConvertTo-Json -InputObject $roundtrip -Depth 20 -Compress) -cne $saved) { throw 'Mode helper changed Scratchpad rules' }
         if ($content.Contains($probe) -ne $tiled) { throw 'Mode mismatch' }
     }
     $blocked = $false

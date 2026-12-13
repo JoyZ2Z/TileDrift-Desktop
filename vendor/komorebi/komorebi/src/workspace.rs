@@ -747,10 +747,14 @@ impl Workspace {
                     adjusted_work_area.add_padding(container_padding);
                     adjusted_work_area.add_padding(border_offset);
                     adjusted_work_area.add_padding(border_width);
-                    window.set_position(&adjusted_work_area, true)?;
+                    if !crate::native_fullscreen::active(window.hwnd) {
+                        window.set_position(&adjusted_work_area, true)?;
+                    }
                 };
             } else if let Some(window) = &mut self.maximized_window {
-                window.maximize();
+                if !crate::native_fullscreen::active(window.hwnd) {
+                    window.maximize();
+                }
             } else if !self.containers().is_empty() {
                 // windows that were not what they were told to be since the last layout, which
                 // is something that animations only show once they are done
@@ -847,6 +851,11 @@ impl Workspace {
                             }
 
                             for window in container.windows() {
+                                // Keep the slot and its saved width but do not move, resize,
+                                // restore or change the frame style of an app-owned fullscreen.
+                                if crate::native_fullscreen::active(window.hwnd) {
+                                    continue;
+                                }
                                 if container
                                     .focused_window()
                                     .is_some_and(|w| w.hwnd == window.hwnd)

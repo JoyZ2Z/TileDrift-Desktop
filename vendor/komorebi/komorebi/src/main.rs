@@ -336,6 +336,7 @@ fn main() -> eyre::Result<()> {
 
     {
         let mut wm = wm.lock();
+        wm.adopt_startup_scratchpad();
         wm.retile_all(false)?;
         wm.update_known_hwnds();
     }

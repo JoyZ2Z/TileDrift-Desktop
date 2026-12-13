@@ -1,5 +1,5 @@
 {
-  "$schema": "https://raw.githubusercontent.com/LGUG2Z/komorebi/72aa4c97ade72b802a008bdba4bf59cca04df665/schema.json",
+  "$schema": "./schema.json",
   "app_specific_configuration_path": "@@KOMO_PROFILE@@/applications.json",
   "manage_rules": [
     [
@@ -35,6 +35,18 @@
         "id": "微信",
         "matching_strategy": "Equals"
       }
+    ]
+  ],
+  "scratchpad_rules": [
+    [
+      {"kind":"Exe","id":"Weixin.exe","matching_strategy":"Equals"},
+      {"kind":"Class","id":"Qt51514QWindowIcon","matching_strategy":"Equals"},
+      {"kind":"Title","id":"微信","matching_strategy":"Equals"}
+    ],
+    [
+      {"kind":"Exe","id":"lx-music-desktop.exe","matching_strategy":"Equals"},
+      {"kind":"Class","id":"Chrome_WidgetWin_1","matching_strategy":"Equals"},
+      {"kind":"Title","id":"User api","matching_strategy":"DoesNotEqual"}
     ]
   ],
   "ignore_rules": [

@@ -122,7 +122,7 @@ impl WindowManager {
         let foreground = WindowsApi::foreground_window().ok();
         let workspace = self.focused_workspace_mut()?;
 
-        if workspace.begin_scrolling_pan().is_none() {
+        if workspace.foreground_fullscreen() || workspace.begin_scrolling_pan().is_none() {
             return Ok(());
         }
 
@@ -195,6 +195,10 @@ impl WindowManager {
     fn pan_begin(&mut self, first_t: Option<f64>) -> eyre::Result<()> {
         let monitor_idx = self.focused_monitor_idx();
         let workspace_idx = self.focused_workspace_idx()?;
+        if self.focused_workspace()?.foreground_fullscreen() {
+            self.abort_pan_for_workspace_switch();
+            return Ok(());
+        }
         let previous = PAN.lock().take();
         let interrupted = live_resize::begin_steps();
         let single_monitor = WindowsApi::monitor_rects().len() == 1;

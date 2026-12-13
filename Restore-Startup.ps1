@@ -1,15 +1,20 @@
 #Requires -Version 7.2
 [CmdletBinding(SupportsShouldProcess)]
-param([string] $Root = (Join-Path $env:LOCALAPPDATA KomoDesk), [switch] $NoStart)
+param([string] $Root = (Join-Path $env:LOCALAPPDATA KomoDesk), [switch] $NoStart, [switch] $VerifyOnly)
 
 $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath($Root)
 . "$PSScriptRoot/scripts/Startup.ps1"
 . "$PSScriptRoot/scripts/Touchpad.ps1"
+# Verify the existing build before querying or changing any logon tasks.
+Assert-DesktopPayload -Root $Root -Restoring:(!$VerifyOnly)
+if ($VerifyOnly) {
+    Write-Host "Desktop build and profiles verified at $Root. No startup settings changed."
+    return
+}
 $actions = Get-PortableStartupActions $Root
 $owned = @{}
 foreach ($name in $actions.Keys) { $owned[$name] = Get-OwnedPortableTask $Root $name }
-Assert-DesktopPayload -Root $Root -Restoring
 $record = Get-Content -LiteralPath (Join-Path $Root 'previous-touchpad.json') -Raw | ConvertFrom-Json -AsHashtable
 if (!$record.Applied) { throw 'This installation has no saved touchpad settings. Run setup.cmd to install the current version.' }
 if (!$PSCmdlet.ShouldProcess($Root, 'Restore logon tasks and touchpad settings for this installation')) { return }

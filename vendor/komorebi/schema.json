@@ -422,6 +422,16 @@
       "format": "int32",
       "default": 50
     },
+    "scratchpad_rules": {
+      "description": "Eligible main windows that open as visible Scratchpad members.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/MatchingRule"
+      }
+    },
     "slow_application_compensation_time": {
       "description": "How long to wait when compensating for slow applications, in milliseconds",
       "type": [

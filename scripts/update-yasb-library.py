@@ -32,6 +32,12 @@ DEFER = {
 }
 
 
+def once(source: str, needle: str, replacement: str) -> str:
+    if source.count(needle) != 1:
+        raise ValueError(f"Unexpected YASB startup contract: {needle}")
+    return source.replace(needle, replacement)
+
+
 def deferred_sources(source_zip: Path):
     with source_zip.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != SOURCE_SHA256:
@@ -79,7 +85,7 @@ def deferred_sources(source_zip: Path):
         # Reuse the existing Qt native event filter and only notify the bar
         # targeted by the WM. No global input hook or per-frame state queries.
         bar = prefix.removesuffix("services/") + "bar/"
-        appbar = source.read(bar + "appbar.py").decode("utf-8")
+        appbar = source.read(bar + "appbar.py").decode("utf-8").replace("\r\n", "\n")
         window = source.read(bar + "window.py").decode("utf-8")
         marker = 'WM_TASKBARCREATED = RegisterWindowMessage("TaskbarCreated")'
         branch = "                if msg.message == WM_TASKBARCREATED:"
@@ -89,10 +95,175 @@ def deferred_sources(source_zip: Path):
         appbar = appbar.replace(marker, marker + '\nWM_PAN = RegisterWindowMessage("CosmicBar.WorkspacePan.v1")')
         appbar = appbar.replace(branch, """                if WM_PAN and msg.message == WM_PAN:
                     bar = self._bars.get(msg.hwnd)
-                    if bar is not None and 0 <= msg.wParam <= 65535 and 0 <= msg.lParam <= 10002:
-                        bar.workspacePan.emit(msg.wParam, msg.lParam)
+                    if bar is not None and 0 <= msg.wParam <= 262143 and 0 <= msg.lParam <= 10002:
+                        bar.workspacePan.emit(msg.wParam & 65535, msg.lParam)
+                        if (fade := self._fades.get(msg.hwnd)) is not None:
+                            fade.pan(msg.wParam >> 16, msg.lParam)
+                elif WM_SHELL_FOCUS and msg.message == WM_SHELL_FOCUS and msg.wParam in (4, 0x8004):
+                    for fade in self._fades.values():
+                        fade.activated()
                 elif msg.message == WM_TASKBARCREATED:""")
-        yield "bar/appbar", appbar
+        appbar = once(appbar, "instance._intended_visible = {}", "instance._fades = {}")
+        appbar = once(appbar, "_intended_visible: dict[int, bool]", "_fades: dict[int, Any]")
+        registration = "        self._bars[hwnd] = bar\n        self._intended_visible[hwnd] = True"
+        appbar = once(appbar, registration, """        self._bars[hwnd] = bar
+        if (old := self._fades.pop(hwnd, None)) is not None:
+            old.dispose()
+        if getattr(bar, "hide_on_fullscreen", False):
+            self._fades[hwnd] = _FullscreenFade(hwnd, bar)""")
+        appbar = once(appbar, "        self._intended_visible.pop(hwnd, None)", """        if (guard := self._fades.pop(hwnd, None)) is not None:
+            guard.dispose()""")
+        start = "    def _handle_fullscreen(self, hwnd: int, opening: bool) -> None:"
+        if appbar.count(start) != 1 or not appbar.rstrip().endswith("self._intended_visible[hwnd] = True"):
+            raise ValueError("Unexpected YASB fullscreen contract")
+        yield "bar/appbar", appbar[:appbar.index(start)] + r'''    def _handle_fullscreen(self, hwnd: int, opening: bool) -> None:
+        guard = self._fades.get(hwnd)
+        if guard is not None and not (opening and self._foreground_is_excluded()):
+            guard.shell(opening)
+
+
+from ctypes import wintypes
+from PyQt6.QtCore import QPropertyAnimation, QEasingCurve
+from core.utils.win32.bindings.user32 import MonitorFromWindow, GetMonitorInfo, IsWindowVisible
+from core.utils.win32.utils import is_window_cloaked
+
+# No new global hook. The existing taskbar service already receives SHELLHOOK.
+WM_SHELL_FOCUS = RegisterWindowMessage("SHELLHOOK")
+_client = ctypes.WinDLL("user32").GetClientRect
+_client.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+_to_screen = ctypes.WinDLL("user32").ClientToScreen
+_to_screen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+
+
+def _screen_covered(bar_hwnd):
+    """Check the actual foreground client, never a maximized outer frame."""
+    hwnd = GetForegroundWindow()
+    if not hwnd or hwnd == bar_hwnd or not IsWindowVisible(hwnd) or is_window_cloaked(hwnd):
+        return None
+    if GetClassName(hwnd) in EXCLUDED_WINDOW_CLASSES:
+        return None
+    monitor = MonitorFromWindow(hwnd)
+    if not monitor or monitor != MonitorFromWindow(bar_hwnd):
+        return None
+    info = GetMonitorInfo(monitor)
+    r, p = wintypes.RECT(), wintypes.POINT()
+    if not info or not _client(hwnd, ctypes.byref(r)) or not _to_screen(hwnd, ctypes.byref(p)):
+        return None
+    screen = info.rcMonitor
+    return max(abs(p.x-screen.left), abs(p.y-screen.top),
+               abs(p.x+r.right-screen.right), abs(p.y+r.bottom-screen.bottom)) <= 2
+
+
+class _FullscreenFade:
+    """One owner of opacity and Z order. No repeating timer or frame queries."""
+    def __init__(self, hwnd, bar):
+        self.hwnd, self.bar = hwnd, bar
+        self.hidden = self.sliding = self.landing = False
+        self.front = True
+        self.pending_exit = False
+        self.animation = QPropertyAnimation(bar, b"opacity", bar)
+        self.animation.setEasingCurve(QEasingCurve.Type.InOutSine)
+        self.animation.finished.connect(self._end)
+        self.check = QTimer(bar)
+        self.check.setSingleShot(True)
+        self.check.timeout.connect(self._verify)
+        self.check.start(150)
+
+    def dispose(self):
+        self.check.stop()
+        self.animation.stop()
+        self.animation.deleteLater()
+        self.check.deleteLater()
+
+    def _stack(self, front, force=False):
+        if front != self.front or force:
+            self.front = front
+            SetWindowPos(self.hwnd, HWND_TOPMOST if front else HWND_BOTTOM,
+                         0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+
+    def _end(self):
+        if self.hidden and not self.sliding:
+            self._stack(False, True)
+
+    def _fade(self, hide):
+        if hide == self.hidden and self.animation.state() == self.animation.State.Running:
+            return
+        self.animation.stop()
+        self.hidden = hide
+        target = 0.0 if hide else 1.0
+        alpha = self.bar.opacity()
+        if not hide:
+            self._stack(True)
+        if abs(target-alpha) < .005:
+            self.bar.setOpacity(target)
+            if hide:
+                self._stack(False, True)
+            return
+        self.animation.setStartValue(alpha)
+        self.animation.setEndValue(target)
+        self.animation.setDuration(max(32, round(96*abs(target-alpha))))
+        self.animation.start()
+
+    def pan(self, flags, value):
+        if not flags:
+            if self.sliding or value >= 10001:
+                self.sliding = self.landing = False
+                self.check.start(60)
+            return
+        self.pending_exit = False
+        src, dst = bool(flags & 1), bool(flags & 2)
+        end = value >= 10001
+        if not self.sliding:
+            self.animation.stop()
+            self.sliding = True
+            self.landing = False
+        t = (1.0 if value == 10001 else 0.0) if end else value / 10000
+        # Fully transparent before a fullscreen destination reaches the top.
+        p = min(1., max(0., (t - .08) / .84))
+        p = p*p*(3-2*p)
+        alpha = (not src)*(1-p) + (not dst)*p
+        if end:
+            self.sliding = False
+            self.landing = True
+            self._fade(dst if value == 10001 else src)
+            self.check.start(145)
+        else:
+            self.bar.setOpacity(alpha)
+            self._stack(alpha > 0.)
+            # Only for a lost end packet or a daemon that exited mid-gesture.
+            self.check.start(8000)
+
+    def shell(self, opening):
+        if self.sliding or self.landing:
+            return
+        covered = None if opening else _screen_covered(self.hwnd)
+        self.pending_exit = not opening and self.hidden and covered is None
+        if self.pending_exit:
+            # During activation the desktop may briefly own the foreground.
+            self.check.start(80)
+            return
+        if opening or covered is not True:
+            self._fade(opening)
+        self.check.start(125)
+
+    def activated(self):
+        if not self.sliding and not self.landing:
+            self.check.start(48)
+
+    def _verify(self):
+        stale = self.sliding
+        self.sliding = self.landing = False
+        covered = _screen_covered(self.hwnd)
+        if covered is not None:
+            self._fade(covered)
+        elif self.pending_exit:
+            self._fade(False)
+        elif stale:
+            self._fade(self.hidden)
+        self.pending_exit = False
+
+
+'''
         # The shell URI opens only. Send the native toggle once, in the GUI
         # process, without invoking PowerShell or keeping a second state flag.
         yield "bar/window", window.replace(signal, signal + """

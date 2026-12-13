@@ -44,6 +44,7 @@ use std::collections::HashMap;
 
 mod scratchpad;
 mod focus_recovery;
+mod native_fullscreen;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;

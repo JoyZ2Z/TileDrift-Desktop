@@ -372,6 +372,9 @@ impl WindowManager {
             crate::windows_api::chromium::forget(event.hwnd());
             self.forget_minimized_window(event.hwnd());
         }
+        if matches!(event, WindowManagerEvent::Destroy(..)) {
+            self.scratchpad.destroyed(event.hwnd());
+        }
         // Handle identity loss even during pause. HWNDs are recycled by Windows.
         if self.scratchpad.contains(event.hwnd())
             && (self.is_paused
@@ -395,6 +398,53 @@ impl WindowManager {
             self.cancel_workspace_pan()?;
             self.switcher_active = true;
             return Ok(());
+        }
+        if let WindowManagerEvent::FullscreenChange(_, window) = event {
+            let hwnd = window.hwnd;
+            if !window.is_window()
+                || !window.is_visible()
+                || window.is_miminized()
+                || self.scratchpad.parked(hwnd)
+            {
+                return Ok(());
+            }
+            let full = crate::native_fullscreen::active(hwnd);
+            if self.known_hwnds.contains_key(&hwnd) {
+                if !self.focused_workspace()?.contains_window(hwnd)
+                    || self.workspace_pan.is_some()
+                    || window.is_cloaked().unwrap_or(true)
+                {
+                    return Ok(());
+                }
+                if full {
+                    crate::animation::native_dispatcher::NativeDispatcher::cancel_movement(hwnd);
+                } else if !window.is_maximized()
+                    && !crate::live_resize::is_dragging(hwnd)
+                    && !self.pan_active
+                    && self
+                        .focused_workspace()?
+                        .container_idx_for_window(hwnd)
+                        .is_some()
+                {
+                    // Reapply the existing column slot, not the observed video size.
+                    let _in_place = crate::live_resize::InPlace::new();
+                    self.update_focused_workspace(false, false)?;
+                }
+                self.sync_float_layer();
+                border_manager::send_notification(Some(hwnd));
+                transparency_manager::send_notification();
+                return Ok(());
+            }
+            if !full
+                || WindowsApi::foreground_window().ok() != Some(hwnd)
+                || self.switcher_active
+                || window.is_cloaked().unwrap_or(true)
+            {
+                return Ok(());
+            }
+            // Some clients show a borderless HWND before sizing or focusing it.
+            // Route it through normal admission, including ignore rules.
+            event = WindowManagerEvent::Show(WinEvent::ObjectShow, window);
         }
         let legacy_switcher_selection = matches!(
             event,
@@ -647,9 +697,15 @@ impl WindowManager {
         let mut rule_debug = RuleDebug::default();
 
         let should_manage = switcher_selected
+            || (self.known_hwnds.contains_key(&hwnd)
+                && (matches!(
+                    event,
+                    WindowManagerEvent::Destroy(..) | WindowManagerEvent::Minimize(..)
+                )))
             || float_home.is_some()
             || scroll_current_workspace
-            || event.window().should_manage(Some(event), &mut rule_debug)?;
+            || event.window().should_manage(Some(event), &mut rule_debug)?
+            || (self.known_hwnds.contains_key(&hwnd) && crate::native_fullscreen::active(hwnd));
 
         if should_manage && !switcher_selected && self.workspace_pan_event(event)? {
             return Ok(());
@@ -658,6 +714,23 @@ impl WindowManager {
         // All event handlers below this point should only be processed if the event is
         // related to a window that should be managed by the WindowManager.
         if !should_manage {
+            // An untracked popup can take foreground without ever entering
+            // the managed rings. Handle its lifetime before this early return.
+            if native_foreground
+                || (matches!(
+                    event,
+                    WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
+                ) && WindowsApi::foreground_window().ok() == Some(hwnd))
+                || (matches!(
+                    event,
+                    WindowManagerEvent::Hide(..)
+                        | WindowManagerEvent::Destroy(..)
+                        | WindowManagerEvent::Minimize(..)
+                        | WindowManagerEvent::Cloak(..)
+                ) && self.float_layer.yielded_to(hwnd))
+            {
+                self.sync_float_layer();
+            }
             let mut transparency_override = false;
 
             if transparency_manager::TRANSPARENCY_ENABLED.load_consume() {
@@ -1166,6 +1239,15 @@ impl WindowManager {
                             focused_monitor_idx,
                             focused_workspace_idx,
                         );
+                        let automatic = if first_placement
+                            && matches!(event, WindowManagerEvent::Show(..))
+                            && self.focused_workspace()?.monocle_container.is_none()
+                            && self.focused_workspace()?.maximized_window.is_none()
+                        {
+                            self.scratchpad.candidate(window, &rule_debug)
+                        } else {
+                            None
+                        };
                         let workspace = self.focused_workspace_mut()?;
                         let workspace_contains_window = workspace.contains_window(window.hwnd);
                         let monocle_container = workspace.monocle_container.clone();
@@ -1201,7 +1283,16 @@ impl WindowManager {
                                     }
                                 }
 
-                                if behaviour.float_override
+                                let fullscreen = crate::native_fullscreen::active(window.hwnd);
+                                // A new borderless presentation is an overlay on this
+                                // workspace, not another column in the editor's strip.
+                                let presentation = fullscreen
+                                    && window.style().is_ok_and(|style| {
+                                        !style.contains(crate::styles::WindowStyle::CAPTION)
+                                    });
+                                if presentation
+                                    || automatic.is_some()
+                                    || behaviour.float_override
                                     || behaviour.floating_layer_override
                                     || (should_float
                                         && !matches!(event, WindowManagerEvent::Manage(_)))
@@ -1219,8 +1310,12 @@ impl WindowManager {
                                     // Center floating windows according to the proper placement if not
                                     // on a floating workspace
                                     let center_spawned_floats =
-                                        placement.should_center() && workspace.tile;
+                                        !fullscreen && placement.should_center() && workspace.tile;
+                                    let position = workspace.floating_windows().len();
                                     workspace.floating_windows_mut().push_back(window);
+                                    if presentation || automatic.is_some() {
+                                        workspace.floating_windows.focus(position);
+                                    }
                                     workspace.layer = WorkspaceLayer::Floating;
                                     if center_spawned_floats {
                                         let _placement = first_placement
@@ -1231,9 +1326,16 @@ impl WindowManager {
                                             placement.should_resize(),
                                         )?;
                                     }
+                                    if let Some(pid) = automatic {
+                                        let tiled = !(should_float
+                                            || behaviour.float_override
+                                            || behaviour.floating_layer_override);
+                                        self.scratchpad.register(window.hwnd, pid, tiled);
+                                    }
                                     self.update_focused_workspace(false, false)?;
                                 } else {
                                     let _placement = (first_placement
+                                        && !fullscreen
                                         && workspace.tile
                                         && workspace.monocle_container.is_none()
                                         && workspace.maximized_window.is_none())
@@ -1554,6 +1656,7 @@ impl WindowManager {
                 let workspace = self.focused_workspace_mut()?;
 
                 if WindowsApi::is_zoomed(window.hwnd)
+                    && !crate::native_fullscreen::active(window.hwnd)
                     && workspace.maximized_window.is_none()
                     && workspace.monocle_container.is_none()
                     && workspace.container_idx_for_window(window.hwnd).is_some()
@@ -1580,7 +1683,8 @@ impl WindowManager {
                     self.update_focused_workspace(false, false)?;
                 }
             }
-            WindowManagerEvent::MouseCapture(..)
+            WindowManagerEvent::FullscreenChange(..)
+            | WindowManagerEvent::MouseCapture(..)
             | WindowManagerEvent::Cloak(..)
             | WindowManagerEvent::TitleUpdate(..) => {}
         };

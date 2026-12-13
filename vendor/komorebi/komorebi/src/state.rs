@@ -65,6 +65,8 @@ pub struct State {
     // Only written on a clean daemon exit, never in IPC notifications.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     restart_minimized: Vec<(usize, usize, isize, u32, MinimizedOrigin)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) restart_pad: Vec<crate::scratchpad::RestartMember>,
     pub is_paused: bool,
     pub resize_delta: i32,
     pub new_window_behaviour: WindowContainerBehaviour,
@@ -82,6 +84,7 @@ pub struct State {
 impl State {
     pub fn for_restart(wm: &WindowManager) -> Self {
         let mut state = Self::from(wm);
+        state.restart_pad = wm.scratchpad.for_restart();
         for (m, monitor) in wm.monitors().iter().enumerate() {
             for (w, ws) in monitor.workspaces().iter().enumerate() {
                 for (&hwnd, &origin) in &ws.minimized_origins {
@@ -370,6 +373,7 @@ impl From<&WindowManager> for State {
             pan_active: wm.pan_active,
             scratchpad: wm.scratchpad.handles(),
             restart_minimized: Vec::new(),
+            restart_pad: Vec::new(),
             is_paused: wm.is_paused,
             work_area_offset: wm.work_area_offset,
             resize_delta: wm.resize_delta,

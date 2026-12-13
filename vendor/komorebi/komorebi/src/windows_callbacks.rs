@@ -56,7 +56,7 @@ pub extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if let Ok(should_manage) = window.should_manage(None, &mut RuleDebug::default())
             && should_manage
         {
-            if is_maximized {
+            if is_maximized && !crate::native_fullscreen::active(window.hwnd) {
                 WindowsApi::restore_window(window.hwnd);
             }
 
@@ -172,6 +172,10 @@ pub extern "system" fn win_event_hook(
     }
 
     if matches!(winevent, WinEvent::ObjectHide | WinEvent::ObjectDestroy) {
+        crate::native_fullscreen::forget(window.hwnd);
+        if matches!(winevent, WinEvent::ObjectDestroy) {
+            ZOOMED.lock().remove(&window.hwnd);
+        }
         crate::reaper::wake();
     }
 
@@ -217,6 +221,16 @@ pub extern "system" fn win_event_hook(
     // registered the new foreground window and this time the correct border colors will be applied
     if matches!(winevent, WinEvent::SystemForeground) && !has_filtered_style(hwnd) {
         border_manager::send_notification(Some(hwnd.0 as isize));
+    }
+
+    // No timer, polling, or changes to the app's own fullscreen state.
+    if matches!(
+        winevent,
+        WinEvent::ObjectLocationChange | WinEvent::SystemForeground | WinEvent::ObjectShow
+    ) && crate::native_fullscreen::changed(window)
+    {
+        let _ = winevent_listener::event_tx()
+            .send(WindowManagerEvent::FullscreenChange(winevent, window));
     }
 
     let event_type = match WindowManagerEvent::from_win_event(winevent, window) {

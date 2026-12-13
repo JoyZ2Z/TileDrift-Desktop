@@ -93,6 +93,9 @@ pub(crate) struct WorkspacePan {
     clip: Rect,
     foreground: Option<isize>,
     top_bar: Option<isize>,
+    fullscreen_flags: usize,
+    commit_only: bool,
+    fullscreen: crate::native_fullscreen::Preview,
     motion: Motion,
     release: ReleaseMotion,
     outgoing: Windows,
@@ -153,7 +156,7 @@ impl WorkspacePan {
     fn bar_progress(&self, to: i32) -> Option<BarProgress> {
         Some(BarProgress {
             hwnd: self.top_bar?,
-            route: self.source * 2 + usize::from(self.motion.sign < 0),
+            route: bar_route(self.source, self.motion.sign, self.fullscreen_flags),
             height: self.motion.height,
             from: self.motion.offset(),
             to,
@@ -165,6 +168,10 @@ impl WorkspacePan {
     }
 
     fn keep_bar_in_front(&self) {
+        // The bar owns its fullscreen fade and Z order for the whole gesture.
+        if self.fullscreen_flags != 0 {
+            return;
+        }
         let Some(bar) = self.top_bar else { return };
         let window = Window::from(bar);
         if !window.is_visible() {
@@ -219,6 +226,12 @@ impl WorkspacePan {
     }
 }
 
+// Low 16 bits remain the original CosmicBar route. Bits 16 and 17
+// identify a fullscreen source and destination, respectively.
+fn bar_route(source: usize, sign: i32, flags: usize) -> usize {
+    (source * 2 + usize::from(sign < 0)) | (flags << 16)
+}
+
 fn matches_top_appbar(frame: Rect, monitor: Rect, work_area: Rect) -> bool {
     work_area.top > monitor.top
         && (frame.top - monitor.top).abs() <= 2
@@ -237,6 +250,7 @@ fn find_top_yasb_bar(monitor: Rect, work_area: Rect) -> Option<isize> {
         if window.is_visible()
             && WindowsApi::window_rect(hwnd)
                 .is_ok_and(|rect| matches_top_appbar(rect, monitor, work_area))
+            && window.class().is_ok_and(|name| name != "YasbBackdrop")
             && window
                 .exe()
                 .is_ok_and(|exe| exe.eq_ignore_ascii_case("yasb.exe"))
@@ -257,7 +271,12 @@ fn intersects(rect: Rect, clip: Rect) -> bool {
         && rect.top + rect.bottom > clip.top
 }
 
-fn preview_windows(workspace: &Workspace, clip: Rect, incoming: bool) -> Windows {
+fn preview_windows(
+    workspace: &Workspace,
+    clip: Rect,
+    incoming: bool,
+    full: &crate::native_fullscreen::Preview,
+) -> Windows {
     let parked: std::collections::HashSet<_> = workspace
         .scrolling_lefts()
         .into_iter()
@@ -269,8 +288,8 @@ fn preview_windows(workspace: &Workspace, clip: Rect, incoming: bool) -> Windows
         .filter(|window| {
             !window.is_miminized()
                 && window.is_visible()
-                && !parked.contains(&window.hwnd)
-                && !window.is_maximized()
+                && (full.includes(window.hwnd)
+                    || (!parked.contains(&window.hwnd) && !window.is_maximized()))
         })
         .filter_map(|window| {
             let actual = WindowsApi::window_rect(window.hwnd).ok()?;
@@ -280,6 +299,7 @@ fn preview_windows(workspace: &Workspace, clip: Rect, incoming: bool) -> Windows
             // A hidden window from an earlier discrete transition may still be off-screen.
             // Use its last layout origin and keep the HWND's current size for translation.
             let rect = if incoming
+                && !full.includes(window.hwnd)
                 && workspace.tile
                 && let Some(layout) = layout
             {
@@ -356,9 +376,20 @@ impl WindowManager {
         ) else {
             return Ok(());
         };
-        if leaving.maximized_window.is_some() || entering.maximized_window.is_some() {
-            return Ok(());
-        }
+        // Preserve native fullscreen bounds, not a tile's stale pre-video origin.
+        // Ordinary OS maximization still needs the no-move release path.
+        let fullscreen = crate::native_fullscreen::Preview::begin(
+            leaving
+                .windows_on_show()
+                .into_iter()
+                .chain(entering.windows_on_show())
+                .filter_map(|w| crate::native_fullscreen::covers(w.hwnd, clip).then_some(w.hwnd))
+                .collect(),
+        );
+        let protected = [leaving, entering].iter().any(|ws| {
+            ws.maximized_window
+                .is_some_and(|w| !fullscreen.includes(w.hwnd))
+        });
         // A keyboard transition is still the owner of these HWNDs until it finishes.
         if leaving
             .windows_on_show()
@@ -372,8 +403,29 @@ impl WindowManager {
         {
             return Ok(());
         }
-        let outgoing = preview_windows(leaving, clip, false);
-        let incoming = preview_windows(entering, clip, true);
+        let (outgoing, incoming) = if protected {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                preview_windows(leaving, clip, false, &fullscreen),
+                preview_windows(entering, clip, true, &fullscreen),
+            )
+        };
+        let fullscreen_flags = usize::from(outgoing.iter().any(|(h, _)| fullscreen.includes(*h)))
+            | (usize::from(incoming.iter().any(|(h, _)| fullscreen.includes(*h))) << 1);
+        if fullscreen_flags != 0
+            && let Some(hwnd) = top_bar
+        {
+            // Signal before staging can emit a spurious shell fullscreen-exit.
+            BarProgress {
+                hwnd,
+                route: bar_route(source, sign, fullscreen_flags),
+                height: clip.bottom,
+                from: 0,
+                to: 0,
+            }
+            .post(0);
+        }
         let mut prepared = Vec::new();
         let entry_offset = -clip.bottom * sign;
         for (hwnd, rect) in incoming {
@@ -417,7 +469,9 @@ impl WindowManager {
         // Parked columns have a thin visible edge for horizontal Pan. Suppress
         // that edge for the vertical gesture without changing Scrolling's viewport.
         let mut parked_outgoing = Vec::new();
-        for (hwnd, on_left) in parked_preview_columns(leaving) {
+        for (hwnd, on_left) in parked_preview_columns(leaving)
+            .filter(|(hwnd, _)| !protected && !fullscreen.includes(*hwnd))
+        {
             let window = Window::from(hwnd);
             if window.is_miminized()
                 || !window.is_visible()
@@ -445,7 +499,10 @@ impl WindowManager {
             target,
             token: self.workspace_pan_token,
             foreground: WindowsApi::foreground_window().ok(),
-            top_bar,
+            top_bar: top_bar.filter(|_| !protected),
+            fullscreen_flags,
+            commit_only: protected,
+            fullscreen,
             clip,
             motion: Motion {
                 height: clip.bottom,
@@ -496,6 +553,9 @@ impl WindowManager {
         };
         let delta = pan.motion.push(dy);
         pan.release.record(t, delta, pressure);
+        if pan.commit_only {
+            return Ok(());
+        }
         pan.keep_bar_in_front();
         let offset = pan.motion.offset();
         native_frame::follow_pan(pan.positions(offset), pan.bar_progress(offset));
@@ -521,6 +581,9 @@ impl WindowManager {
             commit,
             "interactive workspace gesture released"
         );
+        if pan.commit_only {
+            return self.finish_active_workspace_pan(commit);
+        }
         pan.settling = Some(commit);
         pan.keep_bar_in_front();
         let from = pan.motion.offset();
@@ -713,7 +776,9 @@ impl WindowManager {
                         Destroy(..) => !WindowsApi::is_window(hwnd),
                         Hide(..) => !WindowsApi::is_window_visible(hwnd),
                         Minimize(..) => WindowsApi::is_iconic(hwnd),
-                        Maximize(..) => WindowsApi::is_zoomed(hwnd),
+                        Maximize(..) => {
+                            !pan.fullscreen.includes(hwnd) && WindowsApi::is_zoomed(hwnd)
+                        }
                         Unmanage(..) => true,
                         _ => false,
                     } =>
@@ -734,6 +799,17 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_bar_route_keeps_the_workspace_and_direction() {
+        for flags in 0..4 {
+            for sign in [1, -1] {
+                let route = bar_route(6, sign, flags);
+                assert_eq!(route & 65535, if sign < 0 { 13 } else { 12 });
+                assert_eq!(route >> 16, flags);
+            }
+        }
+    }
 
     #[test]
     fn identify_only_the_reserved_top_bar_not_windows_or_popups() {
@@ -837,6 +913,125 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_keeps_its_real_origin_and_size_at_halfway_and_on_reversal() {
+        let frame = Rect {
+            left: 0,
+            top: 0,
+            right: 3120,
+            bottom: 2080,
+        };
+        let mut pan = WorkspacePan {
+            monitor: 0,
+            source: 0,
+            target: 1,
+            token: 1,
+            clip: frame,
+            foreground: None,
+            top_bar: None,
+            fullscreen_flags: 0,
+            commit_only: false,
+            fullscreen: Default::default(),
+            motion: Motion {
+                height: 2080,
+                sign: -1,
+                distance: 0.0,
+            },
+            release: ReleaseMotion::new(None),
+            outgoing: vec![(-11, frame)],
+            parked_outgoing: vec![],
+            incoming: vec![(-12, frame)],
+            preview_transparency: vec![],
+            settling: None,
+        };
+        for sign in [-1, 1] {
+            pan.motion.sign = sign;
+            for step in [0, 520, 1040, 1560, 1040, 520, 0, 2080] {
+                let positions = pan.positions(step * sign);
+                assert_eq!(
+                    positions[0].1,
+                    Rect {
+                        top: step * sign,
+                        ..frame
+                    }
+                );
+                assert_eq!(
+                    positions[1].1,
+                    Rect {
+                        top: (step - 2080) * sign,
+                        ..frame
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protected_gesture_cancels_on_reverse_and_commits_only_on_release() {
+        let (_, receiver) = crossbeam_channel::bounded(1);
+        let socket =
+            std::path::PathBuf::from(format!("workspace-pan-{}.sock", uuid::Uuid::new_v4()));
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 1000,
+        };
+        let mut wm = WindowManager::new(receiver, Some(socket.clone())).unwrap();
+        let mut monitor = crate::monitor::new(
+            0,
+            clip,
+            clip,
+            "Test".into(),
+            "Test".into(),
+            "Test".into(),
+            None,
+        );
+        monitor.focus_workspace(1).unwrap();
+        monitor.focus_workspace(0).unwrap();
+        wm.monitors_mut().push_back(monitor);
+        let make_pan = || WorkspacePan {
+            monitor: 0,
+            source: 0,
+            target: 1,
+            token: 1,
+            clip,
+            foreground: None,
+            top_bar: None,
+            fullscreen_flags: 0,
+            commit_only: true,
+            fullscreen: Default::default(),
+            motion: Motion {
+                height: clip.bottom,
+                sign: -1,
+                distance: 0.0,
+            },
+            release: ReleaseMotion::new(None),
+            outgoing: vec![],
+            parked_outgoing: vec![],
+            incoming: vec![],
+            preview_transparency: vec![],
+            settling: None,
+        };
+
+        wm.workspace_pan = Some(make_pan());
+        wm.workspace_pan_move(-3.0, 0.0, None).unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        wm.workspace_pan_move(3.0, 100.0, None).unwrap();
+        wm.workspace_pan_release().unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        assert!(wm.workspace_pan.is_none());
+
+        wm.workspace_pan = Some(make_pan());
+        wm.workspace_pan_move(-3.2, 150.0, None).unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        wm.workspace_pan_release().unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
+        assert!(wm.workspace_pan.is_none());
+        drop(wm);
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
     fn workspace_pan_commits_after_release_despite_unrelated_show_event() {
         use crate::window_manager_event::WindowManagerEvent;
         use crate::winevent::WinEvent;
@@ -871,6 +1066,9 @@ mod tests {
             clip,
             foreground: None,
             top_bar: None,
+            fullscreen_flags: 0,
+            commit_only: false,
+            fullscreen: Default::default(),
             motion: Motion {
                 height: clip.bottom,
                 sign: -1,
@@ -967,6 +1165,9 @@ mod tests {
             clip: rect,
             foreground: None,
             top_bar: None,
+            fullscreen_flags: 0,
+            commit_only: false,
+            fullscreen: Default::default(),
             motion: Motion {
                 height: 1000,
                 sign: 1,

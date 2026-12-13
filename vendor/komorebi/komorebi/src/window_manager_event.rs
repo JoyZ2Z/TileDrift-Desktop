@@ -27,6 +27,7 @@ pub enum WindowManagerEvent {
     MouseCapture(WinEvent, Window),
     Maximize(WinEvent, Window),
     Unmaximize(WinEvent, Window),
+    FullscreenChange(WinEvent, Window),
     Manage(Window),
     Unmanage(Window),
     Raise(Window),
@@ -78,6 +79,12 @@ impl Display for WindowManagerEvent {
             Self::Maximize(winevent, window) => {
                 write!(f, "Maximize (WinEvent: {winevent}, Window: {window})")
             }
+            Self::FullscreenChange(winevent, window) => {
+                write!(
+                    f,
+                    "FullscreenChange (WinEvent: {winevent}, Window: {window})"
+                )
+            }
             Self::Unmaximize(winevent, window) => {
                 write!(f, "Unmaximize (WinEvent: {winevent}, Window: {window})")
             }
@@ -106,6 +113,7 @@ impl WindowManagerEvent {
             | Self::MouseCapture(_, window)
             | Self::Maximize(_, window)
             | Self::Unmaximize(_, window)
+            | Self::FullscreenChange(_, window)
             | Self::Raise(window)
             | Self::Manage(window)
             | Self::Unmanage(window)
@@ -131,6 +139,7 @@ impl WindowManagerEvent {
             WindowManagerEvent::MouseCapture(_, _) => "MouseCapture",
             WindowManagerEvent::Maximize(_, _) => "Maximize",
             WindowManagerEvent::Unmaximize(_, _) => "Unmaximize",
+            WindowManagerEvent::FullscreenChange(_, _) => "FullscreenChange",
             WindowManagerEvent::Manage(_) => "Manage",
             WindowManagerEvent::Unmanage(_) => "Unmanage",
             WindowManagerEvent::Raise(_) => "Raise",
@@ -152,6 +161,7 @@ impl WindowManagerEvent {
             | WindowManagerEvent::MouseCapture(event, _)
             | WindowManagerEvent::Maximize(event, _)
             | WindowManagerEvent::Unmaximize(event, _)
+            | WindowManagerEvent::FullscreenChange(event, _)
             | WindowManagerEvent::TitleUpdate(event, _) => Some(event.to_string()),
             WindowManagerEvent::Manage(_)
             | WindowManagerEvent::Unmanage(_)

@@ -853,7 +853,9 @@ impl Window {
     }
 
     pub fn style(self) -> eyre::Result<WindowStyle> {
-        let bits = u32::try_from(WindowsApi::gwl_style(self.hwnd)?)?;
+        // GWL_STYLE is a DWORD even on Win64. WS_POPUP can set the sign
+        // bit on a borderless presentation window.
+        let bits = WindowsApi::gwl_style(self.hwnd)? as u32;
         Ok(WindowStyle::from_bits_truncate(bits))
     }
 
@@ -1176,6 +1178,22 @@ fn window_is_eligible(
                 SLOW_APPLICATION_COMPENSATION_TIME.load(Ordering::SeqCst),
             ));
         }
+    }
+
+    // Slideshow and video surfaces may be separate borderless top-level windows.
+    // Explicit ignore rules and permanent shell exclusions above remain authoritative.
+    if (!style.contains(WindowStyle::CAPTION)
+        || !ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))
+        && !style.contains(WindowStyle::CHILD)
+        && !ex_style.intersects(
+            ExtendedWindowStyle::NOACTIVATE
+                | ExtendedWindowStyle::TOOLWINDOW
+                | ExtendedWindowStyle::DLGMODALFRAME,
+        )
+        && (allow_layered || !ex_style.contains(ExtendedWindowStyle::LAYERED))
+        && crate::native_fullscreen::app_surface(hwnd, exe_name, class)
+    {
+        return true;
     }
 
     if (allow_wsl2_gui || allow_titlebar_removed || style.contains(WindowStyle::CAPTION) && ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))

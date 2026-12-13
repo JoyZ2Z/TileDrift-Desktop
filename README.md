@@ -14,7 +14,7 @@ cd komorebi-yasb-desktop
 
 安装位置默认为 `%LOCALAPPDATA%\KomoDesk`。首次运行需要联网，并可能出现 Visual Studio Build Tools 的 UAC 提示。安装脚本用 Rust 1.96.0 构建 Komorebi 及三个辅助程序，从官方发行包取得 whkd 0.2.10，再用 Python 3.15 构建固定的 YASB 3.0.0 Dev。下载和构建缓存放在同级的 `KomoDesk-build-cache`，便于重试。`Komorebi DWM` 登录任务直接调用 `KomorebiStartup.exe`。它在桌面就绪后静默启动 Komorebi、whkd 和触控板桥，正常冷启动由 C# 直接拉起，PowerShell 7 用于恢复、重载快捷键及合并写入模式偏好。`YASB Reborn` 独立启动并连接 Komorebi。
 
-如果有旧快照中的官方 YASB 安装包，可以跳过 YASB 的源码构建。脚本会校验它是已验证的原包。
+如果有旧快照中的官方 YASB 安装包，可以跳过 YASB 的源码构建。脚本会校验原包，并从缓存或网络读取固定版本的源码来应用全屏联动补丁。源码缺失或校验失败时会在注册启动项前停止。
 
 ```powershell
 .\setup.cmd -YasbMsi 'E:\Backup\yasb-dev-x64.msi'
@@ -41,11 +41,19 @@ cd komorebi-yasb-desktop
 
 横纵三指手势由触控板桥交给 Komorebi，使用原生窗口移动和 DWM 合成。Alt+Tab 选中同一 Scrolling 工作区的屏外窗口时，视口会滑过去。选中其他工作区的窗口时，会进入它原来的工作区并聚焦对应窗口。安装程序恢复已验证的 Windows 高级手势映射，三指的四个原生滑动方向设为无，交由 Komorebi 处理。
 
+## 应用全屏与工作区
+
+视频、幻灯片等原生全屏窗口留在原工作区。三指纵滑时全屏画面跟手移动，反向取消会恢复原位。普通区与全屏区之间切换时顶栏随手势淡入淡出，两个全屏区之间保持隐藏。退出全屏后继续使用原来的布局。
+
 ## 浮窗与 Scratchpad
 
 普通浮窗属于所在工作区。点击平铺窗口可以把输入焦点交给它，浮窗仍叠在平铺窗口上面。切区时普通浮窗随原工作区隐藏，切回后恢复。全屏、最大化和 Monocle 优先。Komorebi 为当前工作区的可见浮窗临时开启 Windows 置顶。收起、跨区隐藏、转为平铺或正常退出时，会解除自己添加的置顶，保留应用原有的置顶设置。异常退出后，下次启动会尝试清理残留标记。
 
-Scratchpad 只收你主动加入的窗口。比如先聚焦微信，按 Win+1 收起微信。切到另一个工作区，单按左 Win 叫出微信，再按一次收起。
+Ditto 等弹窗在前台时，同屏由 Komorebi 置顶的普通浮窗和 Scratchpad 会暂时让位。弹窗关闭或焦点回到普通窗口时恢复置顶。应用自行设置的置顶保持原样。
+
+微信和 LX Music 的主窗口启动时会直接加入 Scratchpad 并保持展开。单按左 Win 收起，再按一次可在当前工作区召回。其他应用仍可按 Win+1 手动加入。此规则不会自动启动应用。
+
+白名单在当前配置的 `scratchpad_rules`，安装模板见 [komorebi.json](templates/komorebi/komorebi.json)。每组内的进程名、窗口类和标题条件需要同时符合，组与组之间任意一组匹配即可。只处理可托管的主窗口，跳过有所有者的弹窗、工具窗和常规对话框。删除对应组可取消后续自动加入，空数组关闭自动加入。
 
 | 按键 | 作用 |
 | --- | --- |
@@ -70,7 +78,7 @@ Scratchpad 只收你主动加入的窗口。比如先聚焦微信，按 Win+1 �
 
 同一次 Windows 登录期间正常重启 Komorebi 时，程序会核对窗口句柄、进程 ID 和最小化状态，尝试恢复仍存在的最小化窗口的归属和顺序。安装到新电脑时不会恢复旧电脑上运行的窗口。
 
-Scratchpad 成员按窗口登记，同一应用的其他窗口不会自动加入。独立的对话框、未托管窗口、最大化窗口和 Monocle 暂不接收。正常退出 Komorebi 会解除隐藏，重启后清空成员。窗口关闭后，重新打开应用需要再次加入。对已召出的成员按 Alt + T 或 Alt + Shift + T 转为平铺，也会将它移出 Scratchpad。前者会记住应用偏好，后者只改本次。
+Scratchpad 按窗口登记。Win+2 手动移出后，本次 Komorebi 运行期间同一窗口再次显示不会被自动加入，仍可用 Win+1 主动加入。关闭并重建窗口时重新匹配。正常重启 Komorebi 时会尝试恢复同一登录会话内仍有效的成员和收放状态，并检查当前工作区可见的主窗口。对已召出的成员按 Alt + T 或 Alt + Shift + T 转为平铺，也会将它移出 Scratchpad。前者会记住应用偏好，后者只改本次。
 
 Alt+Z 按显示器和工作区分别记住一个窗口，不设还原时限。切到另一个工作区时不会带走它。手动还原或关闭后，下一次 Alt+Z 作用于当前窗口。按住 Z 不会连续最小化。重启快捷键脚本会清空记忆。
 
@@ -85,6 +93,7 @@ Alt+Z 按显示器和工作区分别记住一个窗口，不设还原时限。�
 - 默认安装会创建 `Komorebi DWM` 和 `YASB Reborn` 两项登录任务。使用 `-NoStart` 可以延迟到下次登录再启动。已有同名任务时，先迁移或卸下旧桌面。
 - 检查 Komorebi、whkd 和触控板连接，运行 `pwsh -NoProfile -File "$env:LOCALAPPDATA\KomoDesk\runtime\WorkspacePanTrial.ps1" -Mode Health`。启动器日志为 `logs/task-launcher.log`，桌面集成日志在 `profiles/yasb`。
 - 重装系统或换电脑时，从 GitHub 克隆 `main` 后运行 `setup.cmd`，即可重建新版启动器及完整配置。升级前备份 `profiles`，其中可能包含后来写入的浮动偏好。Git 标签保留历史版本。
+- 用 `.\Restore-Startup.ps1 -Root <安装目录> -VerifyOnly` 核对本地构建的 Komorebi 和 YASB 是否与安装记录一致，并检查配置文件。验证不会写入任务或触控板设置，也适用于 `-BuildOnly` 生成的目录。白名单等个性化设置不参与文件哈希校验。恢复自启动不会升级旧程序。旧版目录请用对应版本的脚本恢复，重装新版请用新版 setup.cmd 和新目录。
 - 已完成安装时，可用 `pwsh -ExecutionPolicy Bypass -File .\Restore-Startup.ps1` 恢复两项登录任务和安装时的触控板映射。自定义安装目录时加 `-Root`。用 `-NoStart` 将首次启动留到下一次登录。
 - `.\setup.cmd -Root C:\Temp\KomoDesk-other` 可指定安装位置。安装程序要求新目录，以避免覆盖现有设置。登录任务指向安装目录，所以搬移目录后需要重新安装。
 - 移除本仓库安装的登录任务并恢复安装前的触控板设置，运行 `pwsh -ExecutionPolicy Bypass -File .\Remove-Startup.ps1`。该脚本保留安装目录。

@@ -50,6 +50,7 @@ Copy-Item -LiteralPath "$PSScriptRoot/scripts/Native.ps1" -Destination "$stage/s
 Copy-Item -LiteralPath "$PSScriptRoot/templates/windows-touchpad.json" -Destination "$stage/profiles"
 try {
     Write-DesktopProfiles $PSScriptRoot $stage $Root $LxMusicExe $OneCommanderExe $CodexExe
+    Copy-Item -LiteralPath "$PSScriptRoot/vendor/komorebi/schema.json" -Destination "$stage/profiles/komorebi/schema.json"
     if (!$PrepareOnly) {
         $null = New-Item -ItemType Directory -Path $cache -Force
         Write-Host 'Building the frozen Komorebi source...'
@@ -68,6 +69,8 @@ try {
         Write-Host 'Staging YASB 3.0.0 Dev 6c57d5f0...'
         Install-YasbRuntime $cache "$stage/yasb/app" $YasbMsi $PythonExe
         Get-DesktopFonts $cache "$stage/fonts"
+        # Pair the locally built daemon and bar. Editable profiles are deliberately excluded.
+        Get-DesktopCoreIdentity $stage | ConvertTo-Json | Set-Content -LiteralPath "$stage/runtime/desktop-core.json"
     }
     Assert-DesktopPayload -Root $stage -ProfilesOnly:$PrepareOnly
     Move-Item -LiteralPath $stage -Destination $Root

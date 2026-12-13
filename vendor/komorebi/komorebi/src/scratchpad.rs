@@ -1,7 +1,40 @@
-//! Explicit session-only membership. A shown member is one native float;
+//! Manual and rule-based session membership. A shown member is one native float;
 //! a parked member is cloaked, detached and never routed to its former desk.
 use crate::core::ScratchpadAction as Action;
-use crate::window::Window;
+use crate::core::config_generation::MatchingRule;
+use crate::styles::{ExtendedWindowStyle as Ex, WindowStyle as Style};
+use crate::window::{RuleDebug, Window, should_act};
+
+pub(crate) static RULES: parking_lot::Mutex<Vec<MatchingRule>> =
+    parking_lot::Mutex::new(Vec::new());
+
+fn main_surface(info: &RuleDebug) -> bool {
+    info.should_manage
+        && info.class.as_deref() != Some("#32770")
+        && info
+            .window_style
+            .as_ref()
+            .is_some_and(|s| !s.contains(Style::CHILD))
+        && info
+            .extended_window_style
+            .as_ref()
+            .is_some_and(|s| !s.intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::DLGMODALFRAME))
+}
+
+fn rule_matches(info: &RuleDebug) -> bool {
+    if !main_surface(info) {
+        return false;
+    }
+    let (Some(title), Some(exe), Some(class), Some(path)) =
+        (&info.title, &info.exe_name, &info.class, &info.path)
+    else {
+        return false;
+    };
+    // Same lock order as config reload. Reuse admission metadata and compiled regexes.
+    let regex = crate::REGEX_IDENTIFIERS.lock();
+    let rules = RULES.lock();
+    !rules.is_empty() && should_act(title, exe, class, path, &rules, &regex).is_some()
+}
 use crate::window_manager::WindowManager;
 use crate::windows_api::WindowsApi;
 use crate::windows_api::float_layer::{exclude_parked, reveal_parked};
@@ -23,8 +56,23 @@ impl Entry {
     }
 }
 
+// Only saved on an orderly, same-session restart. A bare HWND from a
+// notification or an old dump is never authority to hide a window.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub(crate) struct RestartMember {
+    hwnd: isize,
+    pid: u32,
+    exe: String,
+    hidden: bool,
+    tiled: bool,
+    rank: usize,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Scratchpad {
+    // A manual removal wins over delayed Show events, until this HWND dies.
+    opted_out: std::collections::HashMap<isize, u32>,
     entries: Vec<Entry>, // insertion order, never shuffled by focus
     recent: Vec<isize>,  // least to most recently used, bounded by membership
 }
@@ -48,7 +96,35 @@ impl Scratchpad {
     pub(crate) fn parked(&self, h: isize) -> bool {
         self.get(h).is_some_and(|e| e.hidden)
     }
-    fn register(&mut self, h: isize, pid: u32, tiled: bool) {
+    pub(crate) fn candidate(&self, win: Window, info: &RuleDebug) -> Option<u32> {
+        if self.contains(win.hwnd)
+            || !rule_matches(info)
+            || WindowsApi::has_owner(win.hwnd)
+            || win.is_maximized()
+            || !win.is_visible()
+            || win.is_miminized()
+            || win.is_cloaked().unwrap_or(true)
+            || crate::native_fullscreen::active(win.hwnd)
+        {
+            return None;
+        }
+        let pid = win.process_id();
+        (pid != 0 && self.opted_out.get(&win.hwnd) != Some(&pid)).then_some(pid)
+    }
+
+    pub(crate) fn manual_remove(&mut self, h: isize) {
+        if let Some(entry) = self.get(h) {
+            self.opted_out.insert(h, entry.pid);
+        }
+        self.forget(h);
+    }
+
+    pub(crate) fn destroyed(&mut self, h: isize) {
+        self.opted_out.remove(&h);
+    }
+
+    pub(crate) fn register(&mut self, h: isize, pid: u32, tiled: bool) {
+        self.opted_out.remove(&h);
         if !self.contains(h) {
             self.entries.push(Entry {
                 hwnd: h,
@@ -74,6 +150,23 @@ impl Scratchpad {
         self.entries.retain(|e| e.hwnd != h);
         self.recent.retain(|&other| other != h);
     }
+    pub(crate) fn for_restart(&self) -> Vec<RestartMember> {
+        self.entries
+            .iter()
+            .filter(|e| e.live())
+            .filter_map(|e| {
+                Some(RestartMember {
+                    hwnd: e.hwnd,
+                    pid: e.pid,
+                    exe: Window::from(e.hwnd).exe().ok()?,
+                    hidden: e.hidden,
+                    tiled: e.tiled,
+                    rank: self.recent.iter().position(|&h| h == e.hwnd)?,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn restore_on_exit(&mut self) {
         for e in self.entries.drain(..) {
             if e.hidden && e.live() {
@@ -139,6 +232,109 @@ fn detach_float(ws: &mut Workspace, h: isize) {
 }
 
 impl WindowManager {
+    // Startup enumeration precedes the first live Show. Reconcile only
+    // visible, single-window slots after restoring the same-session dump.
+    pub fn adopt_startup_scratchpad(&mut self) {
+        if RULES.lock().is_empty() {
+            return;
+        }
+        let foreground = WindowsApi::foreground_window().ok();
+        for mon in self.monitors.elements_mut() {
+            let Some(ws) = mon.focused_workspace_mut() else {
+                continue;
+            };
+            if ws.monocle_container.is_some() || ws.maximized_window.is_some() {
+                continue;
+            }
+            for w in ws.windows_on_show() {
+                if self.scratchpad.contains(w.hwnd) {
+                    continue;
+                }
+                let mut info = RuleDebug::default();
+                if !w.should_manage(None, &mut info).unwrap_or(false) {
+                    continue;
+                }
+                let Some(pid) = self.scratchpad.candidate(w, &info) else {
+                    continue;
+                };
+                let mut tiled = false;
+                if let Some(idx) = ws.container_idx_for_window(w.hwnd) {
+                    let c = &ws.containers()[idx];
+                    if c.windows().len() != 1 || c.locked {
+                        continue;
+                    }
+                    let focus = ws.focused_container_idx();
+                    if ws.remove_container_by_idx(idx).is_none() {
+                        continue;
+                    }
+                    if !ws.containers().is_empty() {
+                        ws.focus_container(
+                            (focus - usize::from(idx < focus)).min(ws.containers().len() - 1),
+                        );
+                    }
+                    ws.floating_windows_mut().push_back(w);
+                    tiled = info.matches_floating_applications.is_none();
+                }
+                let Some(pos) = ws.floating_windows().iter().position(|v| v.hwnd == w.hwnd) else {
+                    continue;
+                };
+                self.scratchpad.register(w.hwnd, pid, tiled);
+                if foreground == Some(w.hwnd) || ws.containers().is_empty() {
+                    ws.floating_windows.focus(pos);
+                    ws.layer = WorkspaceLayer::Floating;
+                }
+            }
+        }
+        if let Some(h) = foreground {
+            self.scratchpad.focused(h);
+        }
+    }
+
+    pub(crate) fn resume_pad(&mut self, state: &crate::state::State) {
+        if !self.scratchpad.is_empty() || state.restart_pad.is_empty() {
+            return;
+        }
+        for e in &state.restart_pad {
+            let h = e.hwnd;
+            let win = Window::from(h);
+            if !state.scratchpad.contains(&h)
+                || self.scratchpad.contains(h)
+                || e.pid == 0
+                || e.exe.is_empty()
+                || !win.is_window()
+                || win.process_id() != e.pid
+                || win.exe().as_ref().ok() != Some(&e.exe)
+                || win.is_miminized()
+                || WindowsApi::has_owner(h)
+            {
+                continue;
+            }
+            let mut desks = state
+                .monitors
+                .elements()
+                .iter()
+                .flat_map(|m| m.workspaces());
+            if e.hidden {
+                if desks.any(|ws| ws.contains_window(h)) {
+                    continue;
+                }
+            } else if !desks.any(|ws| ws.floating_windows().iter().any(|w| w.hwnd == h)) {
+                continue;
+            }
+            self.scratchpad.register(h, e.pid, e.tiled);
+            if e.hidden && (self.hide_pad_member(h).is_err() || !self.scratchpad.parked(h)) {
+                self.scratchpad.forget(h);
+            }
+        }
+        self.scratchpad.recent.sort_by_key(|h| {
+            state
+                .restart_pad
+                .iter()
+                .find(|e| e.hwnd == *h)
+                .map(|e| e.rank)
+        });
+    }
+
     fn detach_pad_float(&mut self, h: isize) {
         for monitor in self.monitors_mut() {
             for ws in monitor.workspaces_mut() {
@@ -326,7 +522,7 @@ impl WindowManager {
             ws.layer = WorkspaceLayer::Tiling;
             ws.focus_container_by_window(h)?;
         }
-        self.scratchpad.forget(h);
+        self.scratchpad.manual_remove(h);
         self.forget_minimized_window(h);
         self.update_focused_workspace(false, false)?;
         self.sync_float_layer();
@@ -433,6 +629,67 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_members_open_visible_and_explicit_removal_wins() {
+        let mut pad = Scratchpad::default();
+        pad.register(40, 20, false);
+        assert_eq!(pad.handles(), vec![40]);
+        assert!(!pad.parked(40));
+        assert_eq!(pad.desired(Action::Recent), Some(vec![]));
+        pad.manual_remove(40);
+        assert_eq!(pad.opted_out.get(&40), Some(&20));
+        assert!(pad.is_empty());
+        pad.register(40, 20, false);
+        assert!(pad.opted_out.is_empty());
+        pad.manual_remove(40);
+        pad.destroyed(40);
+        assert!(pad.opted_out.is_empty());
+    }
+
+    #[test]
+    fn main_surface_rejects_tool_windows_and_dialogs() {
+        let mut info = RuleDebug {
+            should_manage: true,
+            window_style: Some(Style::from_bits_truncate(0x96C70000)),
+            extended_window_style: Some(Ex::from_bits_truncate(0x108)),
+            class: Some("Qt51514QWindowIcon".into()),
+            ..Default::default()
+        };
+        assert!(main_surface(&info));
+        info.extended_window_style = Some(Ex::TOOLWINDOW);
+        assert!(!main_surface(&info));
+        info.extended_window_style = Some(Ex::empty());
+        info.class = Some("#32770".into());
+        assert!(!main_surface(&info));
+    }
+
+    #[test]
+    fn allowlist_parser_and_matching_are_separate_from_float_rules() {
+        let source=std::env::var_os("KOMODESK_TEST_PAD_CONFIG")
+            .map(|path|std::fs::read_to_string(path).unwrap())
+            .unwrap_or_else(||r#"{"scratchpad_rules":[[{"kind":"Exe","id":"Weixin.exe","matching_strategy":"Equals"},{"kind":"Class","id":"Qt51514QWindowIcon","matching_strategy":"Equals"},{"kind":"Title","id":"微信","matching_strategy":"Equals"}],[{"kind":"Exe","id":"lx-music-desktop.exe","matching_strategy":"Equals"},{"kind":"Class","id":"Chrome_WidgetWin_1","matching_strategy":"Equals"},{"kind":"Title","id":"User api","matching_strategy":"DoesNotEqual"}]]}"#.to_string());
+        let config = crate::static_config::StaticConfig::read_raw(&source).unwrap();
+        let rules = config.scratchpad_rules.unwrap();
+        let regex = std::collections::HashMap::new();
+        let hit = |title: &str, exe: &str, class: &str| {
+            should_act(title, exe, class, "", &rules, &regex).is_some()
+        };
+        assert!(hit("微信", "Weixin.exe", "Qt51514QWindowIcon"));
+        assert!(!hit("设置", "Weixin.exe", "Qt51514QWindowIcon"));
+        assert!(hit(
+            "LX Music",
+            "lx-music-desktop.exe",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!hit(
+            "User api",
+            "lx-music-desktop.exe",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!hit("LX Music", "msedge.exe", "Chrome_WidgetWin_1"));
+        assert!(!hit("Ditto", "Ditto.exe", "QPasteClass"));
+    }
+
     #[test]
     fn forgetting_the_last_member_falls_back_to_actual_usage() {
         let mut pad = Scratchpad::default();
