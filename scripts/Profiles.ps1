@@ -7,7 +7,7 @@ function New-PinnedApps {
     param([string] $Directory, [string] $OneCommanderExe, [string] $CodexExe)
     Add-Type -AssemblyName System.Drawing
     $shell = New-Object -ComObject WScript.Shell
-    $startApps = @(Get-StartApps -ErrorAction SilentlyContinue)
+    try { $startApps = @(Get-StartApps -ErrorAction Stop) } catch { $startApps = @() }
     $program32 = [Environment]::GetFolderPath('ProgramFilesX86')
     $terminal = Find-ExistingFile @("$env:LOCALAPPDATA/Microsoft/WindowsApps/wt.exe")
     $termArgs = if ($terminal) { '"' + (Join-Path $PSHOME pwsh.exe) + '"' } else { '' }
@@ -18,14 +18,16 @@ function New-PinnedApps {
             "$env:LOCALAPPDATA/Programs/Microsoft VS Code/Code.exe", "$env:ProgramFiles/Microsoft VS Code/Code.exe") }
         @{ Key='terminal'; Name='PowerShell 7'; Label='PS'; Pattern='(?!)'; Paths=@($terminal,"$PSHOME/pwsh.exe"); Arguments=$termArgs }
         @{ Key='edge'; Name='Microsoft Edge'; Label='E'; Pattern='(?i)^Microsoft Edge$'; Paths=@(
-            "$program32/Microsoft/Edge/Application/msedge.exe", "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe"); Arguments='--profile-directory=Default' }
+            "$program32/Microsoft/Edge/Application/msedge.exe", "$env:ProgramFiles/Microsoft/Edge/Application/msedge.exe"); Arguments=('--user-data-dir="' + (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') + '" --profile-directory=Default') }
         @{ Key='codex'; Name='Codex'; Label='Cx'; Pattern='(?i)^Codex$'; Paths=@($CodexExe,"$env:LOCALAPPDATA/Programs/Codex/Codex.exe") }
     )
     foreach ($entry in $catalog) {
         $app = $startApps | Where-Object Name -match $entry.Pattern | Select-Object -First 1
         $exe = Find-ExistingFile $entry.Paths
+        # An AppsFolder launch cannot pass the canonical Edge profile arguments.
+        if ($entry.Key -eq 'edge') { $app = $null }
         if (!$app -and !$exe -and $entry.Key -eq 'codex') {
-            $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1
+            try { $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop | Select-Object -First 1 } catch { $package = $null }
             if ($package) {
                 $app = [pscustomobject]@{ AppID = "$($package.PackageFamilyName)!App" }
             } elseif (Test-Path -LiteralPath "$env:LOCALAPPDATA/Microsoft/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0") {

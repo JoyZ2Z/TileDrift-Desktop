@@ -117,7 +117,6 @@ class KomorebiEventListener(QThread):
     def _listen(self) -> None:
         buffer = create_string_buffer(self.buffer_size)
         while self._app_running:
-            should_reconnect = True
             pan_in_progress = False
             self._first_snapshot = True
             try:
@@ -145,6 +144,8 @@ class KomorebiEventListener(QThread):
 
                     try:
                         event_message = json.loads(data.decode("utf-8"))
+                        if not isinstance(event_message, dict):
+                            continue
                         state = event_message["state"]
                         event = event_message["event"]
                         if isinstance(event, dict) and event.get("type") == "PanGesture":
@@ -161,20 +162,18 @@ class KomorebiEventListener(QThread):
                             pan_in_progress = bool(state.get("pan_active", pan_in_progress))
                             state["_yasb_pan_in_progress"] = pan_in_progress
                             self.state_changed.emit(state)
-                    except KeyError, ValueError:
-                        logging.exception("Failed to parse komorebi state. Received data: %s", data)
-            except BaseException, Exception:
+                    except (KeyError, ValueError, TypeError):
+                        # A snapshot may contain private window names and be several MB.
+                        logging.warning("Ignoring invalid Komorebi snapshot (%d bytes)", len(data))
+            except Exception:
                 logging.exception("Komorebi has disconnected from the named pipe %s", self.pipe_name)
             finally:
                 self._close_pipe()
                 self.state_changed.emit(None)
-                if not self._app_running:
-                    should_reconnect = False
-                elif should_reconnect:
-                    logging.info("Attempting to reconnect to Komorebi...")
-                    if self._stop_event.wait(3 if self._first_snapshot else 0.5):
-                        should_reconnect = False
-            if not should_reconnect:
+            if not self._app_running:
+                break
+            logging.info("Attempting to reconnect to Komorebi...")
+            if self._stop_event.wait(3 if self._first_snapshot else 0.5):
                 break
 
     def stop(self):
@@ -233,6 +232,7 @@ class KomorebiEventListener(QThread):
         """The next message komorebi writes, or None when stop() came first. Raises ERROR_BROKEN_PIPE once komorebi
         closes the pipe."""
         chunks: list[bytes] = []
+        size_read = 0
         while True:
             overlapped = OVERLAPPED(hEvent=self._io_event)
             if not ReadFileOverlapped(pipe, buffer, byref(overlapped)):
@@ -246,6 +246,9 @@ class KomorebiEventListener(QThread):
             # A message longer than the buffer comes in parts, each but the last with ERROR_MORE_DATA
             if not ok and (error := GetLastError()) != ERROR_MORE_DATA:
                 raise WinError(error)
+            size_read += size
+            if size_read > 32 * 1024 * 1024 or (not ok and size == 0):
+                raise OSError("Invalid Komorebi pipe message length")
             chunks.append(string_at(buffer, size))
             if ok:
                 return b"".join(chunks)

@@ -6,6 +6,7 @@ import QtQuick.Templates as T
 import Yasb
 import Yasb.Bar
 import Yasb.Themes
+import "../../shared"
 
 Item {
     id: powerMenu
@@ -143,6 +144,7 @@ Item {
     Text {
         anchors.centerIn: parent
         text: powerMenu.settings.icon
+        transform: CosmicIconMotion { id: iconMotion }
         scale: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 1
             : powerHit.pressed ? 0.92 : powerHit.containsMouse ? 1.06 : 1
         Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
@@ -158,7 +160,7 @@ Item {
         hoverEnabled: true
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
-        onClicked: powerMenu.open()
+        onClicked: { iconMotion.play(); powerMenu.open() }
     }
 
     Component {

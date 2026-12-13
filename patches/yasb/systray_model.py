@@ -333,7 +333,12 @@ class SystrayModel(QObject):
             return
         pid = foreground_pid()
         if pid is None:
-            # Between windows
+            # Between windows, or locked desktop with no owner. Do not leave
+            # a 100 ms menu watcher running for the duration of a lock.
+            if self._menu_missing_since is None:
+                self._menu_missing_since = now
+            elif now - self._menu_missing_since >= 2:
+                self._end_menu()
             return
         if pid == os.getpid():
             # The app showed no menu, has not responded, or the popup regained focus.

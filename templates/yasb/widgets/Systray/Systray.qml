@@ -7,6 +7,7 @@ import Yasb
 import Yasb.Bar
 import Yasb.Common
 import Yasb.Themes
+import "../../shared"
 
 Item {
     id: systray
@@ -282,7 +283,7 @@ Item {
         opacity: Drag.active ? 0.3 : 1
         Accessible.role: Accessible.Button
         Accessible.name: tip
-        Accessible.onPressAction: tray.click(iconId, Qt.LeftButton)
+        Accessible.onPressAction: { iconMotion.play(); tray.click(iconId, Qt.LeftButton) }
 
         Drag.active: dragHandler.active
         Drag.dragType: Drag.Automatic
@@ -314,6 +315,7 @@ Item {
             height: systray.settings.iconSize
             sourceSize: Qt.size(width, height)
             source: button.source
+            transform: CosmicIconMotion { id: iconMotion; enabled: systray.motion && !systray.dragging }
             scale: !systray.motion || systray.dragging ? 1 : tap.pressed ? 0.92 : hover.hovered ? 1.06 : 1
             Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
             smooth: true
@@ -329,6 +331,7 @@ Item {
             acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
             onTapped: (point, mouseButton) => {
                 const leftClick = mouseButton === Qt.LeftButton
+                if (leftClick && !(tap.point.modifiers & systray.pinKey)) iconMotion.play()
                 if (leftClick && (tap.point.modifiers & systray.pinKey))
                     tray.togglePinned(button.iconId)
                 else if (leftClick && tap.tapCount === 2)
@@ -368,16 +371,25 @@ Item {
         implicitHeight: Math.max(systray.settings.iconSize, showsLabel ? labelText.implicitHeight : 0) + 8
         Accessible.role: Accessible.Button
         Accessible.name: popup.visible ? "Hide more icons" : "Show more icons"
-        Accessible.onPressAction: systray.togglePopup()
+        function activateToggle() {
+            if (showsLabel) labelMotion.play()
+            else chevronMotion.play()
+            systray.togglePopup()
+        }
+        Accessible.onPressAction: activateToggle()
 
-        Rectangle {
+        CosmicFeedback {
+            id: trayFeedback
             anchors.fill: parent
-            radius: 4
-            color: toggleHover.hovered ? systray.settings.hoveredColor : "transparent"
+            hot: toggleHover.hovered
+            held: trayTap.pressed
+            tint: systray.settings.textColor
         }
 
         Label {
             id: labelText
+            transform: CosmicIconMotion { id: labelMotion; enabled: systray.motion }
+            scale: trayFeedback.zoom
 
             anchors.centerIn: parent
             visible: toggle.showsLabel
@@ -389,7 +401,9 @@ Item {
 
         Text {
             anchors.centerIn: parent
+            transform: CosmicIconMotion { id: chevronMotion; enabled: systray.motion }
             visible: !toggle.showsLabel
+            scale: trayFeedback.zoom
             text: systray.settings.chevronIcon
             color: systray.settings.textColor
             font.family: systray.settings.iconFont.family
@@ -403,7 +417,8 @@ Item {
             }
 
             Behavior on rotation {
-                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                enabled: systray.motion
+                NumberAnimation { duration: 105; easing.type: Easing.OutCubic }
             }
         }
 
@@ -414,10 +429,11 @@ Item {
         }
 
         TapHandler {
+            id: trayTap
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onTapped: (point, mouseButton) => {
                 if (mouseButton === Qt.LeftButton)
-                    systray.togglePopup()
+                    toggle.activateToggle()
                 else
                     systray.openMenu(toggle.mapToGlobal(point.position))
             }

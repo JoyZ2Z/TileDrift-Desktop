@@ -38,11 +38,12 @@ function Register-PortableStartupTask([string] $Name, $Action) {
 function Assert-DesktopPayload {
     param([string] $Root, [switch] $ProfilesOnly, [switch] $Restoring)
     $required = @(
-        'runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1','runtime/FocusScrollingColumn.ps1',
+        'runtime/AltResize.ahk','runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1','runtime/FocusScrollingColumn.ps1',
         'scripts/Native.ps1','profiles/komorebi/komorebi.json','profiles/komorebi/whkdrc',
         'profiles/komorebi/save-komorebi-window-modes.ps1','profiles/komorebi/applications.json',
         'profiles/windows-touchpad.json','profiles/yasb/config.yaml','profiles/yasb/themes/cosmic.qml',
-        'profiles/yasb/layouts/cosmic-top.qml','profiles/yasb/shared/CosmicButton.qml',
+        'profiles/yasb/layouts/cosmic-top.qml','profiles/yasb/shared/CosmicButton.qml','profiles/yasb/shared/CosmicIconMotion.qml',
+        'profiles/yasb/shared/CosmicFeedback.qml','profiles/yasb/shared/monitors/CosmicMonitor.qml',
         'profiles/yasb/shared/CosmicMenu.qml','profiles/yasb/actions/Open-QuickSettings.ps1',
         'profiles/yasb/widgets/Taskbar/TaskbarPreview.qml'
     )

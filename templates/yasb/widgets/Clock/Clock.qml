@@ -8,6 +8,7 @@ import Yasb
 import Yasb.Bar
 import Yasb.Common
 import Yasb.Themes
+import "../../shared"
 
 Label {
     id: clock
@@ -124,7 +125,7 @@ Label {
     }
 
     // The theme's text colour, and the bar's font with the parts settings.font sets
-    color: theme.colors.success
+    color: Qt.lighter(theme.colors.success, 1 + 0.10 * clockFeedback.warmth + 0.16 * clockFeedback.pressure)
     horizontalAlignment: Text.AlignHCenter
     topPadding: 3
     bottomPadding: 3
@@ -156,8 +157,18 @@ Label {
         function onYChanged() { if (calendar.visible) clock.placePopup() }
     }
 
+    background: CosmicFeedback {
+        id: clockFeedback
+        hot: clockMouse.containsMouse
+        held: clockMouse.pressed
+        tint: Qt.alpha(clock.theme.colors.hover, 1)
+    }
+    // Keep the calendar anchor and time width fixed.
     MouseArea {
+        id: clockMouse
         anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
         onClicked: mouse => {
             if (mouse.button === Qt.LeftButton)

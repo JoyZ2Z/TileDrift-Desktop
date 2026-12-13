@@ -12,11 +12,6 @@ Item {
     readonly property int selected: workspace?.stackIndex ?? -1
     property var foreground: focus.window.hwnd ?? 0
     property var workspace: workspaces.workspaces.find(item => item.active)
-    property bool coverTracking: false
-    property var coverTarget: 0
-    readonly property string coverWorkspaceKey: workspaces.connected && !workspaces.paused
-        && workspace?.tile === true && workspaces.monitorIndex >= 0
-        ? workspaces.monitorIndex + ":" + workspace.index : ""
     readonly property bool needsFocusCheck: workspace?.tile === true
         && workspace.layer === "Floating" && workspace.windowCount > 0
     implicitWidth: count > 1 ? buttons.implicitWidth + 4 : 0
@@ -25,16 +20,8 @@ Item {
 
     function refresh() {
         const desk = stack.workspace
-        if (!desk || !desk.focused || !stack.coverWorkspaceKey)
-            return
-        const target = coverTarget
-        if (target && target === foreground && desk.floatCount > 0 && !minimizeCovered.running) {
-            coverTarget = 0
-            minimizeCovered.command = [desktopAction, "minimize-covered", String(target),
-                                       String(workspaces.monitorIndex), String(desk.index)]
-            minimizeCovered.run()
-        } else if (needsFocusCheck && desk.floatCount === 0 && !desk.maximized
-                   && desk.tiledHwnd && !recoverFocus.running) {
+        if (stack.needsFocusCheck && desk.focused && workspaces.connected && !workspaces.paused
+            && desk.floatCount === 0 && !desk.maximized && desk.tiledHwnd && !recoverFocus.running) {
             recoverFocus.command = [desktopAction, "recover-focus", String(desk.tiledHwnd)]
             recoverFocus.run()
         }
@@ -47,24 +34,10 @@ Item {
         }
     }
 
-    function cancelCoverCheck() {
-        coverTarget = 0
-    }
-
-    onCoverWorkspaceKeyChanged: cancelCoverCheck()
-    onForegroundChanged: {
-        cancelCoverCheck()
-        if (coverTracking && coverWorkspaceKey !== "")
-            coverTarget = foreground
-        if ((coverTarget && workspace?.floatCount > 0) || needsFocusCheck)
-            settle.restart()
-    }
-    onWorkspaceChanged: if ((coverTarget && workspace?.floatCount > 0) || needsFocusCheck) settle.restart()
+    onForegroundChanged: if (needsFocusCheck) settle.restart()
+    onWorkspaceChanged: if (needsFocusCheck) settle.restart()
     onNeedsFocusCheckChanged: if (needsFocusCheck) settle.restart()
-    Component.onCompleted: {
-        coverTracking = true
-        if (needsFocusCheck) settle.start()
-    }
+    Component.onCompleted: if (needsFocusCheck) settle.start()
     readonly property string cli: "@@BIN@@/komorebic-no-console.exe"
     readonly property string desktopAction: "@@RUNTIME@@/bin/komorebi-window-action.exe"
     Timer { id: settle; interval: 180; onTriggered: stack.refresh() }
@@ -76,11 +49,6 @@ Item {
     }
     KomorebiWorkspacesModel { id: workspaces; screenName: stack.bar.screenName }
 
-    Process {
-        id: minimizeCovered
-        timeout: 1000
-        onRunningChanged: if (!running && stack.coverTarget) settle.restart()
-    }
     Process { id: recoverFocus; timeout: 1500 }
     Process { id: action; timeout: 1500; onFinished: settle.restart() }
 

@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Controls
 import Yasb
 import Yasb.Bar
+import "../../shared"
 import "../../shared/monitors"
 import Yasb.Themes
 
@@ -75,8 +76,20 @@ Item {
         onDataChanged: cpu.history = [...cpu.history, monitor.data.percent.total].slice(-60)
     }
 
+    CosmicFeedback {
+        id: feedback
+        anchors.fill: parent
+        anchors.topMargin: 3
+        anchors.bottomMargin: 3
+        hot: monitorHit.containsMouse && monitorHit.enabled
+        held: monitorHit.pressed
+        tint: Qt.alpha(cpu.theme.colors.hover, 1)
+    }
+
     Row {
         id: row
+        // Keep the click target, popup anchor, and reserved text width fixed.
+        scale: feedback.motion ? 1 + 0.35 * (feedback.zoom - 1) : 1
 
         height: parent.height
         spacing: 4
@@ -111,6 +124,8 @@ Item {
     }
 
     MouseArea {
+        id: monitorHit
+        hoverEnabled: true
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         cursorShape: Qt.PointingHandCursor
@@ -141,8 +156,9 @@ Item {
         stats: visible ? [
             ["Current frequency", monitor.data.freq.current.toFixed(0) + " MHz"],
             ["Base frequency", monitor.data.freq.max.toFixed(0) + " MHz"],
-            ["Physical cores", String(monitor.data.cores.physical)],
-            ["Logical processors", String(monitor.data.cores.total)]
+            ["Cores / Logical", monitor.data.cores.physical + " / " + monitor.data.cores.total],
+            ["CPU Package", Number.isFinite(monitor.data.packageWatts) && monitor.data.packageWatts > 0
+                ? monitor.data.packageWatts.toFixed(1) + " W" : "N/A"]
         ] : []
     }
 }

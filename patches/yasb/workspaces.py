@@ -17,6 +17,50 @@ from core.utils.worker import run_in_worker
 logger = logging.getLogger("komorebi_workspaces")
 
 
+def _window_owners(state, monitor_index):
+    """One revision for both owner filtering and the ordered slots on each desk."""
+    owners, tiles = {}, {}
+    members = set(state.get("scratchpad") or [])
+    for m, screen in enumerate((state.get("monitors") or {}).get("elements", [])):
+        for w, desk in enumerate((screen.get("workspaces") or {}).get("elements", [])):
+            home = w if m == monitor_index else -1
+            for key, origin in (desk.get("minimized_origins") or {}).items():
+                if not isinstance(key, str) or not key.isdecimal() or len(key) > 19:
+                    continue
+                hwnd = int(key)
+                if not hwnd or hwnd in members:
+                    continue
+                slot = origin.get("Tiling") if isinstance(origin, dict) else None
+                if type(slot) is int and slot >= 0:
+                    if home >= 0:
+                        tiles.setdefault(w, []).append([hwnd, slot])
+                elif origin != "Floating":
+                    continue
+                owners[hwnd] = home
+            # Native rows can minimize before the WM detaches the window.
+            for win in (desk.get("floating_windows") or {}).get("elements", []):
+                hwnd = win.get("hwnd")
+                if type(hwnd) is int and hwnd > 0 and hwnd not in members:
+                    owners[hwnd] = home
+            for container in (desk.get("containers") or {}).get("elements", []):
+                for win in (container.get("windows") or {}).get("elements", []):
+                    hwnd = win.get("hwnd")
+                    if type(hwnd) is int and hwnd > 0 and hwnd not in members:
+                        owners[hwnd] = home
+    for slots in tiles.values():
+        slots.sort(key=lambda pair: pair[1])
+    return [[hwnd, home] for hwnd, home in owners.items()], tiles
+
+
+def _pad_icons(members, windows, revision):
+    """Global insertion order comes from the WM. Local floats only supply visibility."""
+    shown = {w["hwnd"] for w, floating in windows if floating}
+    return [
+        {"hwnd": h, "hidden": h not in shown, "source": window_icon_url(h, revision)}
+        for h in dict.fromkeys(item for item in members if type(item) is int and item > 0)
+    ]
+
+
 class _WorkspaceFeed(QObject):
     """The one komorebi subscription every workspace widget shares, running while at least one exists."""
 
@@ -38,20 +82,30 @@ class _WorkspaceFeed(QObject):
         self._publish.setSingleShot(True)
         self._publish.setInterval(0)
         self._publish.timeout.connect(self.changed.emit)
+        # The pipe normally reconnects inside its worker. Only a failed thread
+        # startup/exit needs another attempt here, never while idle or closing.
+        self._restart = QTimer(self)
+        self._restart.setSingleShot(True)
+        self._restart.setInterval(3000)
+        self._restart.timeout.connect(self._start)
 
     def acquire(self) -> None:
+        if self._closed:
+            return
         self._users += 1
         self._start()
 
     @pyqtSlot()
     def release(self) -> None:
+        if not self._users:
+            return
         self._users -= 1
         if self._users == 0:
             self._stop()
 
     def _start(self) -> None:
         # A listener that is still stopping starts again from _finished
-        if self._listener is not None or not self._users or self._closed:
+        if self._listener is not None or not self._users or self._closed or self._restart.isActive():
             return
         listener = KomorebiEventListener()
         listener.state_changed.connect(self._receive)
@@ -62,7 +116,7 @@ class _WorkspaceFeed(QObject):
 
     @pyqtSlot(object)
     def _receive(self, state: object) -> None:
-        if self._stopping:
+        if self._stopping or self._closed or not self._users or (state is None and self.state is None):
             return
         snapshot = as_node(state)
         monitors = as_node(snapshot.get("monitors")) if snapshot is not None else None
@@ -83,6 +137,7 @@ class _WorkspaceFeed(QObject):
         self.state = None
         self.viewport_state = None
         self._focus_pending = None
+        self._restart.stop()
         self._publish.stop()
         if self._listener is not None and not self._stopping:
             self._stopping = True
@@ -93,7 +148,11 @@ class _WorkspaceFeed(QObject):
         listener, self._listener = self._listener, None
         if listener is not None:
             listener.deleteLater()
-        self._start()
+        if self._stopping:
+            self._start()
+        elif self._users and not self._closed:
+            self._receive(None)
+            self._restart.start()
 
     @pyqtSlot()
     def close(self) -> None:
@@ -106,6 +165,8 @@ class _WorkspaceFeed(QObject):
     def focus(self, monitor: int, workspace: int) -> None:
         # One komorebic runs at a time and only the last workspace asked for waits its turn, so fast scrolling
         # doesn't pile up processes
+        if self._closed or not self._users or self._stopping or self.state is None:
+            return
         self._focus_pending = (monitor, workspace)
         self._send_focus()
 
@@ -278,7 +339,7 @@ class KomorebiWorkspacesModel(QObject):
     # active is the workspace the monitor shows, and focused also needs the monitor to have komorebi's focus.
     # layout is komorebi's name for it, such as BSP or VerticalStack, or Custom; layer is Tiling or Floating,
     # tile is false while the workspace doesn't tile, and monocle and maximized say whether it has a monocle
-    # container or a maximized window. icons is [{hwnd, title, source}] as appIcons chooses, source an image URL
+    # container or a maximized window. icons is [{hwnd, title, source, floating}] as appIcons chooses, source an image URL
     @qml_property("QVariantList", notify=dataChanged)
     def workspaces(self) -> list[dict[str, Any]]:
         return self._workspaces
@@ -346,6 +407,7 @@ class KomorebiWorkspacesModel(QObject):
         active_index = active["index"] if active is not None else -1
         focused_monitor = (as_node(state.get("monitors")) or {}).get("focused")
         workspaces: list[dict[str, Any]] = []
+        owners, slots = _window_owners(state, monitor["index"]) if self.setting("appIcons").get("windowOwners") else ([], {})
         for workspace in client.get_workspaces(monitor):
             windows = self._windows(workspace)
             is_active = workspace["index"] == active_index
@@ -364,6 +426,11 @@ class KomorebiWorkspacesModel(QObject):
                     "monocle": as_node(workspace.get("monocle_container")) is not None,
                     "maximized": as_node(workspace.get("maximized_window")) is not None,
                     "icons": self._icons(windows, is_active),
+                    "minimizedTiles": slots.get(workspace["index"], []),
+                    "windowOwners": owners if is_active else [],
+                    "scratchpad": _pad_icons(state["scratchpad"], windows, IconService.instance().revision)
+                    if is_active and isinstance(state.get("scratchpad"), list)
+                    and self.setting("appIcons").get("scratchpad") else [],
                 }
             )
         return workspaces
@@ -411,6 +478,7 @@ class KomorebiWorkspacesModel(QObject):
             icons.append(
                 {
                     "hwnd": hwnd,
+                    "floating": floating,
                     "title": window.get("title") or window.get("exe") or "",
                     "source": window_icon_url(hwnd, revision),
                 }

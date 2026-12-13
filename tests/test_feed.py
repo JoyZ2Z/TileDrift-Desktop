@@ -15,7 +15,7 @@ listen=method('event_listener','_listen')
 receive=method('workspaces','_receive')
 def run(phases,active=None):
     result=[]
-    feed=NS(_stopping=False,state=None,viewport_state=None,_publish=NS(isActive=lambda:True))
+    feed=NS(_stopping=False,_closed=False,_users=1,state=None,viewport_state=None,_publish=NS(isActive=lambda:True))
     def emit(value):
         receive(feed,value)
         result.append((feed.viewport_state or {}).get('i'))
@@ -81,3 +81,60 @@ for result in [0, 1, 258]:
         assert result == 258
     assert events == ([2500] if not result else [2500, "cancel", "drain"])
 print("Subscription handoff, backoff, cancellation and timeout passed")
+
+pad_icons = method("workspaces", "_pad_icons")
+pad_icons.__globals__["window_icon_url"] = lambda h,rev: (h,rev)
+icons = pad_icons([8,9,9,0,None,False], [({"hwnd":9},True),({"hwnd":10},True)], 3)
+assert [(i["hwnd"],i["hidden"]) for i in icons]==[(8,True),(9,False)]
+
+# No retry storms on failure, queued callbacks after shutdown or orphan tray timers.
+finished = method("workspaces", "_finished")
+for stopping,closed,users,expected in [(False,False,1,["disconnect","retry"]), (False,True,1,[]),
+                                      (True,False,1,["handoff"]), (False,False,0,[])]:
+    events = []
+    obj=NS(_listener=None,_stopping=stopping,_closed=closed,_users=users,
+        _receive=lambda _:events.append("disconnect"),_restart=NS(start=lambda:events.append("retry")),
+        _start=lambda:events.append("handoff"))
+    finished(obj)
+    assert events==expected
+watch = method("systray_model", "_watch_menu")
+ticks = []
+tray = NS(_menu_pid=1,_menu_missing_since=None,_end_menu=lambda:ticks.append(now))
+watch.__globals__.update(time=NS(monotonic=lambda:now), foreground_pid=lambda:None, menu_shown=lambda _:False)
+for now in (0,0.1,1.99,2.01):watch(tray)
+assert ticks==[2.01]
+print("Scratchpad membership, lifecycle backoff, shutdown and lost foreground passed")
+
+# A workspace icon must carry its own layer for active AND passive rows.
+read_icons = method("workspaces", "_icons")
+read_icons.__globals__.update(IconService=NS(instance=lambda: NS(revision=2)),
+                              window_icon_url=lambda h,rev: str(h))
+options = dict(enabledActive=True, enabledPopulated=True)
+model = NS(setting=lambda name: options)
+pairs = [({"hwnd": 1}, False), ({"hwnd": 4}, True), ({"hwnd": 9}, True)]
+for active in [True, False]:
+    icons = read_icons(model, pairs, active)
+    assert [(i["hwnd"],i["floating"]) for i in icons] == [(1, False),(4, True),(9, True)]
+options["hideFloating"] = True
+assert [i["hwnd"] for i in read_icons(model,pairs,True)] == [1]
+print("Icon layer snapshots: active, inactive and filtered passed")
+
+# Include both sides of the minimize event and keep the global pad out of ownership.
+owners = method("workspaces", "_window_owners")
+snap = {"monitors": ring({"workspaces": ring(
+    {"floating_windows": ring({"hwnd": 6}, {"hwnd": 99})},
+    {"minimized_origins": {"7": "Floating", "8": "Tiling", "bad": "Floating"}})},
+    {"workspaces": ring({"minimized_origins": {"9": "Floating"}})}), "scratchpad": [99]}
+assert dict(owners(snap, 0)[0]) == {6: 0, 7: 1, 9: -1}
+assert dict(owners(snap, 1)[0]) == {6: -1, 7: -1, 9: 0}
+assert owners({}, 0) == ([], {})
+print("Minimized float ownership, other monitors, tiled and pad exceptions passed")
+
+mixed = {"minimized_origins":{"11":{"Tiling":2},"8":{"Tiling":0},"12":"Floating","bad":{"Tiling":4}},
+         "containers":ring({"windows":ring({"hwnd":22})})}
+state = {"monitors":ring({"workspaces":ring({},mixed)}), "scratchpad":[99]}
+homes, slots = owners(state,0)
+assert dict(homes)=={8:1,11:1,12:1,22:1}
+assert slots=={1:[[8,0],[11,2]]}
+assert owners(state,1)[1]=={}
+print("Mixed detached layers, sorted tile slots and legacy state passed")

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import Yasb.Bar
+import "../../shared"
 
 Item {
     id: apps
@@ -35,15 +36,7 @@ Item {
                 Accessible.name: modelData.name
                 onClicked: {
                     if (Qt.openUrlExternally(Qt.resolvedUrl(modelData.shortcut)) && apps.motion)
-                        launch.restart()
-                }
-                // Move the artwork only. Repeated clicks restart from the current height.
-                SequentialAnimation {
-                    id: launch
-                    NumberAnimation { target: lift; property: "y"; to: -3; duration: 88; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: lift; property: "y"; to: 0; duration: 105; easing.type: Easing.InQuad }
-                    NumberAnimation { target: lift; property: "y"; to: -0.65; duration: 45; easing.type: Easing.OutQuad }
-                    NumberAnimation { target: lift; property: "y"; to: 0; duration: 60; easing.type: Easing.InOutQuad }
+                        iconMotion.play()
                 }
                 background: Rectangle {
                     radius: 4
@@ -52,7 +45,7 @@ Item {
                         ? Qt.alpha(apps.bar.theme.colors.text, 0.12) : "transparent"
                 }
                 contentItem: Item {
-                    transform: Translate { id: lift }
+                    transform: CosmicIconMotion { id: iconMotion; enabled: apps.motion }
                     scale: !apps.motion ? 1 : button.down ? 0.92 : button.hovered ? 1.06 : 1
                     Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
                     Image {

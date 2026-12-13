@@ -7,6 +7,7 @@ import QtQuick.Layouts
 import Yasb
 import Yasb.Bar
 import Yasb.Themes
+import "../../shared"
 
 Item {
     id: taskbar
@@ -53,7 +54,7 @@ Item {
         // Hides the widget while there is nothing pinned or open
         property bool hideWhenEmpty: true
         property int spacing: 4
-        property int sectionSpacing: 10
+        property int sectionSpacing: 5
         // Space before and after a button's icon and title, or above and below its icon on a vertical bar
         property int buttonPadding: 5
         // Space between a button and the bar's top and bottom edges, or its sides on a vertical bar; the button's
@@ -146,16 +147,82 @@ Item {
         }
         return hwnds
     }
-    readonly property var tiledWorkspace: tiledWorkspaceModel.workspaces.find(workspace => workspace.active)
-    readonly property var tiledWorkspaceWindows: tiledWorkspace?.icons.map(icon => icon.hwnd) ?? []
-    readonly property var floatingWorkspaceWindows: {
-        if (!activeWorkspace || !tiledWorkspace || activeWorkspace.index !== tiledWorkspace.index)
-            return new Set()
-        const tiled = new Set(tiledWorkspaceWindows)
-        return new Set(activeWorkspaceWindows.filter(hwnd => !tiled.has(hwnd)))
+    // One feed revision owns order AND layer, including on inactive workspaces.
+    function splitLayers(icons) {
+        const tiles = [], floats = []
+        for (const icon of icons) {
+            if (icon.floating === true) floats.push(icon)
+            else if (icon.floating === false) tiles.push(icon)
+        }
+        return { tiles, floats }
     }
-    readonly property var columnOrder: scrolling ? tiledWorkspaceWindows : []
-    readonly property var viewportHwnds: new Set(tiledWorkspaceModel.viewportHwnds)
+    // Merge only for presentation. Minimized windows are not live viewport
+    // targets and must never block the early workspace readiness check.
+    function withMinimizedTiles(live, slots, lookup) {
+        if (!slots?.length) return live
+        const result = live.slice()
+        for (const [hwnd, index] of slots) {
+            const value = lookup(hwnd)
+            if (value !== undefined) result.splice(Math.min(index, result.length), 0, value)
+        }
+        return result
+    }
+    readonly property var layers: splitLayers(activeWorkspace?.icons ?? [])
+    readonly property var tiledWorkspaceWindows: layers.tiles.map(icon => icon.hwnd)
+    readonly property var floatingWorkspaceWindows: new Set(layers.floats.map(icon => icon.hwnd))
+    property var presentedFloats: new Set()
+    readonly property var padIcons: workspaceModel.paused ? [] : (activeWorkspace?.scratchpad ?? [])
+    readonly property var padByHwnd: new Map(padIcons.map(icon => [icon.hwnd, icon]))
+    // Native task rows can change before or after the WM detaches a window.
+    // Both the gesture preview and the live strip use this same owner snapshot.
+    readonly property var windowOwners: new Map(workspaceModel.connected && !workspaceModel.paused
+        ? activeWorkspace?.windowOwners ?? [] : [])
+    function onDesk(hwnd, index) {
+        const home = windowOwners.get(hwnd)
+        return home === undefined || home === index || padByHwnd.has(hwnd)
+    }
+    readonly property color padColor: "#89DCEB"
+    property var padKeys: []
+    // Visibility belongs to Komorebi. Only the current foreground HWND owns focus.
+    function padHighlight(hwnd, parked, activeHwnd) {
+        return !parked && hwnd && hwnd === activeHwnd ? 1 : 0
+    }
+    readonly property var focusedHwnd: foreground.window?.hwnd ?? 0
+    component FloatBadge: Rectangle {
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: -2
+        anchors.bottomMargin: -2
+        width: 8
+        height: 7
+        radius: 1
+        color: "#111213"
+        border.width: 1
+        border.color: taskbar.settings.textColor
+    }
+    component PadFrame: Rectangle {
+        required property real leftEdge
+        required property real rightEdge
+        // Keep two pixels of black between the cyan stroke and the shell.
+        x: leftEdge + 2
+        width: Math.max(0, Math.min(rightEdge, parent.width) - x - 2)
+        height: Math.max(0, Math.min(parent.height - 10, taskbar.settings.iconSize + 6))
+        anchors.verticalCenter: parent.verticalCenter
+        radius: taskbar.settings.buttonRadius
+        color: "transparent"
+        border.color: Qt.alpha(taskbar.padColor, 0.40)
+    }
+    Process { id: padAction; timeout: 1500 }
+    function summon(hwnd) {
+        if (!padAction.running) {
+            padAction.command = ["@@RUNTIME@@/bin/komorebi-window-action.exe", "scratchpad", String(hwnd)]
+            padAction.run()
+        }
+    }
+    readonly property var tileOrder: workspaceModel.connected && !workspaceModel.paused
+        && activeWorkspace?.tile === true
+        ? withMinimizedTiles(tiledWorkspaceWindows, activeWorkspace.minimizedTiles, h => h) : []
+    readonly property var viewportHwnds: new Set(workspaceModel.viewportHwnds)
 
     // Native window data can change several times while Komorebi switches workspaces.
     readonly property var availableButtons: {
@@ -163,15 +230,21 @@ Item {
         const others = []
         const foregroundHwnd = foreground.window.hwnd ?? 0
         const retained = new Set(workspaceModel.paused ? [] : activeWorkspaceWindows)
+        for (const icon of padIcons)
+            retained.add(icon.hwnd)
         const included = new Set()
         if (foregroundHwnd && !inactiveWorkspaceWindows.has(foregroundHwnd))
             retained.add(foregroundHwnd)
+        // QVariantList entries can rebind by row when a monitor filter
+        // changes. Own the scalar fields for the lifetime of this snapshot.
+        const snapshot = window => Object.assign({}, window)
         const visibleApps = Array.from(apps.apps, app => ({
             id: app.id,
             name: app.name,
             icon: app.icon,
             pinned: app.pinned,
-            windows: app.windows.filter(window => window.minimized || !inactiveWorkspaceWindows.has(window.hwnd))
+            windows: app.windows.filter(window => onDesk(window.hwnd, activeWorkspace?.index)
+                && (window.minimized || !inactiveWorkspaceWindows.has(window.hwnd))).map(snapshot)
         })).filter(app => app.pinned || app.windows.length > 0)
         for (const app of visibleApps) {
             for (const window of app.windows)
@@ -184,9 +257,10 @@ Item {
         for (const app of allScreens.apps) {
             const additions = []
             for (const window of app.windows) {
-                if (!included.has(window.hwnd) && (window.minimized || retained.has(window.hwnd))) {
+                if (!included.has(window.hwnd) && onDesk(window.hwnd, activeWorkspace?.index)
+                    && (window.minimized || retained.has(window.hwnd))) {
                     included.add(window.hwnd)
-                    additions.push(window)
+                    additions.push(snapshot(window))
                 }
             }
             if (!additions.length)
@@ -196,6 +270,16 @@ Item {
                 visibleApps[index].windows = Array.from(visibleApps[index].windows).concat(additions)
             else
                 visibleApps.push({ id: app.id, name: app.name, icon: app.icon, pinned: app.pinned, windows: additions })
+        }
+        // Cloaking can remove the row from both Windows models. Keep an
+        // actionable icon directly from the WM until the HWND is retired.
+        for (const icon of padIcons) {
+            if (!included.has(icon.hwnd)) {
+                const win = { hwnd: icon.hwnd, title: "Scratchpad", icon: icon.source,
+                    active: false, minimized: false, flashing: false, synthetic: true }
+                visibleApps.push({ id: "pad:" + icon.hwnd, name: "Scratchpad", icon: icon.source,
+                    pinned: false, windows: [win] })
+            }
         }
         for (const app of visibleApps) {
             const into = app.pinned ? pinned : others
@@ -212,42 +296,102 @@ Item {
         return pinned.concat(others.slice().sort((a, b) => rank(a) - rank(b)))
     }
 
+    // The live task list exposes minimize/restore before the debounced layout.
+    // Read only the state here; do not move or recreate the button.
+    readonly property var minimizedByKey: {
+        const states = new Map()
+        for (const entry of availableButtons)
+            if (entry.windows.length)
+                states.set(entry.key, entry.windows.every(w => w.minimized))
+        return states
+    }
+
     readonly property string workspaceKey: {
         return activeWorkspace && workspaceModel.monitorIndex >= 0
             ? workspaceModel.monitorIndex + ":" + activeWorkspace.index : ""
-    }
-    readonly property string tiledWorkspaceKey: {
-        return tiledWorkspace && tiledWorkspaceModel.monitorIndex >= 0
-            ? tiledWorkspaceModel.monitorIndex + ":" + tiledWorkspace.index : ""
     }
     property string presentedWorkspace: ""
     property var presentedViewportHwnds: new Set()
     property string renderedWorkspace: ""
     property var buttons: []
-    property var rightKeys: []
-    property var columnSlots: []
-    // Decide whether to split the sections when entering a workspace.
-    property bool splitSections: false
-
-    function windowGroup(button): int {
-        if (button.windows.length === 0)
-            return 2
-        return button.windows.every(window => window.minimized) ? 1 : 0
+    property var middleKeys: []
+    property var tileSlots: []
+    function groupScratchpad(entries, icons) {
+        const ranks = new Map(icons.map((icon, i) => [icon.hwnd, i]))
+        const pad = []
+        const regular = []
+        for (const entry of entries) {
+            if (ranks.has(entry.windows[0]?.hwnd))
+                pad.push(entry)
+            else
+                regular.push(entry)
+        }
+        pad.sort((a, b) => ranks.get(a.windows[0].hwnd) - ranks.get(b.windows[0].hwnd))
+        return { regular, pad }
     }
 
-    function orderScrollingButtons(opened, freshWorkspace): var {
-        if (!scrolling) {
-            columnSlots = []
+    // The right-hand pad is grouped separately, even when Windows drops
+    // its native task row. Minimized tiles stay in their home strip.
+    function workspaceSections(entries, prior, priorMiddle, tiled, floating, fresh, managed = true) {
+        const tiles = [], middle = [], minimized = [], unused = []
+        const incoming = new Map(entries.map(entry => [entry.key, entry]))
+        function place(entry, existing) {
+            const windows = entry.windows
+            const live = windows.some(w => !w.minimized)
+            const isTile = windows.some(w => tiled.has(w.hwnd))
+            const isFloat = windows.some(w => !w.minimized && floating.has(w.hwnd))
+            if (!windows.length) {
+                unused.push(entry)
+            } else if (isFloat || (!isTile && existing && priorMiddle.has(entry.key))) {
+                middle.push(entry)
+            } else if (!live && !existing && !isTile) {
+                minimized.push(entry)
+            } else if (managed && live && !isTile) {
+                // An unclassified native row cannot claim a tile. A minimized
+                // tile already on this desk still keeps its reserved slot.
+                if (existing && !priorMiddle.has(entry.key)) tiles.push(entry)
+                else middle.push(entry)
+            } else if (!fresh && !existing) {
+                tiles.unshift(entry)
+            } else {
+                tiles.push(entry)
+            }
+        }
+        if (!fresh) {
+            for (const old of prior) {
+                const entry = incoming.get(old.key)
+                if (entry) {
+                    place(entry, true)
+                    incoming.delete(old.key)
+                }
+            }
+        }
+        for (const entry of incoming.values()) place(entry, false)
+        if (fresh && managed) {
+            // Match the passive destination strip, independent of Explorer's
+            // activation order. After landing, keep the established slots.
+            const ranks = new Map(Array.from(floating, (hwnd, i) => [hwnd, i]))
+            const previous = new Map(prior.map((entry, i) => [entry.key, i]))
+            const rank = entry => ranks.get(entry.windows[0]?.hwnd) ?? ranks.size
+            middle.sort((a, b) => rank(a) - rank(b))
+            minimized.sort((a, b) => (previous.get(a.key) ?? prior.length) - (previous.get(b.key) ?? prior.length))
+        }
+        return { tiles, middle: middle.concat(minimized, unused) }
+    }
+
+    function orderTiledButtons(opened, freshWorkspace) {
+        if (!tileOrder.length) {
+            tileSlots = []
             return opened
         }
-        const ranks = new Map(columnOrder.map((hwnd, index) => [hwnd, index]))
+        const ranks = new Map(tileOrder.map((hwnd, index) => [hwnd, index]))
         const rank = button => button.windows.reduce((best, window) =>
-            window.minimized ? best : Math.min(best, ranks.get(window.hwnd) ?? columnOrder.length),
-            columnOrder.length)
-        const nativeKeys = opened.filter(button => rank(button) < columnOrder.length)
+            Math.min(best, ranks.get(window.hwnd) ?? tileOrder.length),
+            tileOrder.length)
+        const nativeKeys = opened.filter(button => rank(button) < tileOrder.length)
             .sort((a, b) => rank(a) - rank(b)).map(button => button.key)
         const present = new Set(opened.map(button => button.key))
-        let slots = freshWorkspace ? [] : columnSlots.filter(key => present.has(key))
+        let slots = freshWorkspace ? [] : tileSlots.filter(key => present.has(key))
         const nativeSet = new Set(nativeKeys)
         const slotKeys = new Set(slots)
         // Keep the slots of minimized tiles. Fill the active slots in the
@@ -262,89 +406,54 @@ Item {
             const before = nativeKeys.slice(index + 1).find(candidate => slots.includes(candidate))
             slots.splice(before === undefined ? slots.length : slots.indexOf(before), 0, key)
         }
-        columnSlots = slots
+        tileSlots = slots
         const positions = new Map(slots.map((key, index) => [key, index]))
         return opened.slice().sort((a, b) => (positions.get(a.key) ?? slots.length)
             - (positions.get(b.key) ?? slots.length))
     }
 
     function presentButtons() {
+        const managed = workspaceModel.connected && !workspaceModel.paused && workspaceModel.monitorIndex >= 0
+        if (managed && !workspaceKey) return
         if (draggedKey !== "")
             return
 
         const changedWorkspace = workspaceKey !== "" && presentedWorkspace !== workspaceKey
         const freshWorkspace = !ready || changedWorkspace
-        const opened = []
-        const right = []
-        if (freshWorkspace) {
-            const minimized = []
-            const unused = []
-            let focused = null
-            for (const button of availableButtons) {
-                const group = windowGroup(button)
-                if (group === 2)
-                    unused.push(button)
-                else if (group === 1)
-                    minimized.push(button)
-                else if (!scrolling && focused === null
-                    && button.windows.some(window => window.active && !window.minimized))
-                    focused = button
-                else
-                    opened.push(button)
-            }
-            if (focused !== null)
-                opened.unshift(focused)
-            right.push(...minimized, ...unused)
-            splitSections = opened.length > 0 && minimized.length > 0
-            presentedWorkspace = workspaceKey
-        } else {
-            // Existing entries keep their side across floating/minimized
-            // changes. Only membership in Scrolling can promote a right entry.
-            const storedRight = new Set(rightKeys)
-            const tiled = new Set(columnOrder)
-            const incoming = new Map(availableButtons.map(button => [button.key, button]))
-            function add(button, isNew) {
-                const isColumn = button.windows.some(window => !window.minimized && tiled.has(window.hwnd))
-                if (!isColumn && (storedRight.has(button.key) || (isNew && windowGroup(button) !== 0))) {
-                    right.push(button)
-                } else if (isNew) {
-                    opened.unshift(button)
-                } else {
-                    opened.push(button)
-                }
-            }
-            for (const button of buttons) {
-                if (incoming.has(button.key)) {
-                    add(incoming.get(button.key), false)
-                    incoming.delete(button.key)
-                }
-            }
-            for (const button of incoming.values())
-                add(button, true)
-        }
-        rightKeys = right.map(button => button.key)
-        buttons = orderScrollingButtons(opened, freshWorkspace).concat(right)
+        const { regular, pad } = groupScratchpad(availableButtons, padIcons)
+        const { tiles, middle } = workspaceSections(regular, buttons, new Set(middleKeys),
+            new Set(tileOrder), floatingWorkspaceWindows, freshWorkspace, managed)
+        // Freeze the outgoing shell before changing group membership. Measuring
+        // old keys against new group IDs can drop a divider for one transition.
+        if (changedWorkspace) aperture.originWidth = aperture.width
+        presentedWorkspace = workspaceKey
+        presentedFloats = floatingWorkspaceWindows
+        middleKeys = middle.map(button => button.key)
+        padKeys = pad.map(button => button.key)
+        buttons = orderTiledButtons(tiles, freshWorkspace).concat(middle, pad)
         refreshPresentedViewport()
     }
 
     function refreshPresentedViewport() {
         if (workspaceKey !== presentedWorkspace)
             return
-        presentedViewportHwnds = scrolling && tiledWorkspaceKey === presentedWorkspace
-            ? viewportHwnds : new Set()
+        presentedViewportHwnds = scrolling ? viewportHwnds : new Set()
     }
 
     function presentWorkspaceIfReady() {
         if (!ready || draggedKey !== "" || workspaceKey === "" || workspaceKey === presentedWorkspace
-            || tiledWorkspaceKey !== workspaceKey)
+            || !workspaceModel.connected || workspaceModel.paused)
             return
 
-        const pending = new Set(activeWorkspaceWindows)
+        const pending = new Set(activeWorkspaceWindows.filter(hwnd => !padByHwnd.has(hwnd)))
         let focused = pending.size === 0
         for (const button of availableButtons) {
             for (const window of button.windows) {
-                if (!window.minimized && pending.delete(window.hwnd))
-                    focused = focused || window.active
+                if (window.minimized || padByHwnd.has(window.hwnd)) continue
+                // Let the normal coalescer handle unmanaged rows. Never publish
+                // an early partial snapshot while native windows are arriving.
+                if (!pending.delete(window.hwnd)) return
+                focused = focused || window.active
             }
         }
         if (pending.size > 0 || !focused)
@@ -353,8 +462,6 @@ Item {
         windowUpdate.stop()
         presentButtons()
     }
-
-    readonly property bool showGroupDivider: layout.dividerAt !== null && draggedKey === ""
 
     readonly property var buttonsByKey: {
         const byKey = {}
@@ -373,43 +480,68 @@ Item {
     readonly property string mimeType: "application/x-yasb-taskbar-button"
     // The button being dragged to a new place, by key; the buttons follow the pointer until it is dropped
     property string draggedKey: ""
-    property int dragLeftCount: -1
 
     // The buttons' keys in their place on the bar, and each button's length along it once its own animations end.
     // Every button is placed from these rather than from the others' current sizes, so a button that grows or
     // shrinks while others move can never leave them overlapping
-    property var placed: []
+    property var placement: ({ keys: [], pad: new Set(), middle: new Set() })
+    readonly property var placed: placement.keys
     property var lengths: ({})
     // Where each button starts along the bar, by key, and the length of them all
-    readonly property var layout: {
+    readonly property int cellSize: settings.iconSize + 2 * settings.buttonPadding
+    readonly property bool fixedCells: settings.titles === "never" && !settings.animation
+    function sectionLayout(keys, sizes, scratch, middle, spacing, gap, cell = 0) {
         const at = {}
-        const right = new Set(rightKeys)
-        const firstRight = placed.findIndex(key => right.has(key))
-        const leftCount = draggedKey !== "" && dragLeftCount >= 0
-            ? Math.min(dragLeftCount, placed.length)
-            : firstRight === -1 ? placed.length : firstRight
-        let offset = 0
-        let leftSpan = 0
-        let dividerAt = null
-        for (let i = 0; i < placed.length; ++i) {
-            const key = placed[i]
-            const length = lengths[key] ?? 0
-            if (splitSections && i >= leftCount && leftSpan > 0 && length > 0 && dividerAt === null) {
-                dividerAt = offset + (settings.sectionSpacing - settings.spacing) / 2
-                offset += settings.sectionSpacing
+        let offset = 0, last = -1, start = -1, end = -1
+        const rules = [-1, -1]
+        const left = [0, -1, -1], right = [0, 0, 0]
+        for (const key of keys) {
+            const length = cell || (sizes[key] ?? 0)
+            const group = scratch.has(key) ? 2 : middle.has(key) ? 1 : 0
+            if (length > 0 && last !== -1 && group !== last) {
+                rules[group - 1] = offset + (gap - spacing) / 2
+                offset += gap
             }
             at[key] = offset
-            // A button shrinking away takes its gap with it
-            offset += length > 0 ? length + settings.spacing : 0
-            if (i < leftCount)
-                leftSpan = offset
+            if (length <= 0) continue
+            if (left[group] < 0) left[group] = offset
+            right[group] = offset + length
+            if (group === 2) {
+                if (start < 0) start = offset
+                end = offset + length
+            }
+            last = group
+            offset += length + spacing
         }
-        return {
-            offsets: at,
-            extent: Math.max(0, offset - settings.spacing),
-            dividerAt: dividerAt,
-            leftCount: leftCount
-        }
+        // An absent section collapses to its preceding edge. Its icons and
+        // divider can then enter together, even when the opposite row is empty.
+        for (let i = 1; i < 3; ++i)
+            if (left[i] < 0) left[i] = right[i] = right[i - 1]
+        return { offsets: at, extent: Math.max(0, offset - spacing),
+            rules, start, end, left, right }
+    }
+    readonly property var layout: sectionLayout(placement.keys, lengths, placement.pad,
+        placement.middle, settings.spacing, settings.sectionSpacing, fixedCells ? cellSize : 0)
+    // Use the same three moving intervals for both rows. Independently
+    // centering two strips lets a float appear among the outgoing tiles.
+    function blendSections(a, b, t) {
+        if (t <= 0) return a
+        if (t >= 1) return b
+        const lerp = (x, y) => x + (y - x) * t
+        const left = a.left.map((x,i) => lerp(x, b.left[i]))
+        const right = a.right.map((x,i) => lerp(x, b.right[i]))
+        const rules = a.rules.map((x,i) => lerp(x < 0 ? a.left[i+1] : x,
+            b.rules[i] < 0 ? b.left[i+1] : b.rules[i]))
+        return {left, right, rules}
+    }
+    readonly property var paintedSections: landing.mix === 0
+        ? layout : blendSections(layout, landing.layout, landing.mix)
+    function sectionOpacity(group, along, length) {
+        if (landing.mix === 0 || landing.mix === 1 || vertical) return 1
+        // Fade the last partial slot at its own edge instead of letting
+        // it overlap the following group. No delegate is moved or removed.
+        const spare = paintedSections.right[group] - along - length
+        return Math.max(0, Math.min(1, 1 + spare / Math.max(1, settings.buttonPadding)))
     }
     readonly property var offsets: layout.offsets
     readonly property real extent: layout.extent
@@ -424,7 +556,7 @@ Item {
     property var leaving: ({})
 
     function setLength(key: string, length: real) {
-        if (lengths[key] === length)
+        if (fixedCells || lengths[key] === length)
             return
         const changed = Object.assign({}, lengths)
         changed[key] = length
@@ -466,12 +598,17 @@ Item {
     // Capture the visible origins only for a permutation of the same slots.
     // A new drag target can arrive before the last move has finished.
     function placeKeys(keys, reset) {
+        const middle = new Set(middleKeys), pad = new Set(padKeys)
         const same = !reset && keys.length === placed.length
+            && keys.every(key => placement.pad.has(key) === pad.has(key)
+                && placement.middle.has(key) === middle.has(key))
         if (same && keys.every((key, i) => placed[i] === key))
             return
         const previous = offsets
         const slide = motion && same && keys.every(key => key in previous)
-        placed = keys
+        // Publish keys and both boundaries together. A layer change is not a
+        // permutation and must never animate through a different section.
+        placement = { keys, pad, middle }
         for (let i = 0; i < delegates.count; ++i) {
             const item = delegates.itemAt(i)
             if (item)
@@ -488,7 +625,6 @@ Item {
         const now = Date.now()
         const switchedWorkspace = presentedWorkspace !== renderedWorkspace
         const known = ready && renderedWorkspace !== "" && presentedWorkspace !== ""
-        const oldWidth = aperture.width
         renderedWorkspace = presentedWorkspace
         const stillLeaving = {}
         for (const key of Object.keys(leaving)) {
@@ -537,16 +673,18 @@ Item {
             // Present just the new snapshot. Never cross-fade a stale workspace.
             arrive.stop()
             previewGuard.stop()
-            strip.departure = 0
-            aperture.originWidth = oldWidth
+            // The gesture has already landed. Only discrete switches animate here.
+            const fromPan = aperture.panning
+            landing.reset(fromPan)
+            aperture.panning = false
             aperture.progress = 1
-            if (known && motion && keys.length)
+            if (known && motion && keys.length && !fromPan)
                 arrive.start()
         } else if (known && motion && !arrive.running && live.length === current.length + 1) {
             const old = new Set(current)
             for (let i = 0; i < delegates.count; ++i) {
                 const item = delegates.itemAt(i)
-                if (item && !old.has(item.key) && buttons[i]?.key === item.key && windowGroup(buttons[i]) === 0)
+                if (item && !old.has(item.key) && buttons[i]?.key === item.key && buttons[i].windows.some(w => !w.minimized))
                     item.launch()
             }
         }
@@ -555,6 +693,7 @@ Item {
             leaveTimer.interval = Math.max(1, soonest - now)
             leaveTimer.restart()
         }
+        if (fixedCells) return
         const kept = {}
         for (const key of keys) {
             if (key in lengths)
@@ -568,7 +707,7 @@ Item {
         const along = vertical ? y : x
         for (const key of placed) {
             const start = offsets[key]
-            const length = lengths[key] ?? 0
+            const length = fixedCells ? cellSize : (lengths[key] ?? 0)
             if (length > 0 && along >= start && along < start + length + settings.spacing)
                 return key
         }
@@ -578,6 +717,9 @@ Item {
     // Moves the dragged button to the place of the one under the pointer
     function dragTo(x: real, y: real) {
         const over = keyAt(x, y)
+        if (padKeys.includes(over) !== padKeys.includes(draggedKey)
+            || middleKeys.includes(over) !== middleKeys.includes(draggedKey))
+            return
         const from = modelIndex(buttonModel, draggedKey, 0)
         const to = modelIndex(buttonModel, over, 0)
         if (over !== "" && from !== -1 && to !== -1 && to !== from) {
@@ -610,15 +752,12 @@ Item {
             apps.pin(entry.app.id, pinnedBefore.size)
         else
             order = keys.filter(key => !(buttonsByKey[key]?.app.pinned ?? true))
-        if (dragLeftCount >= 0)
-            rightKeys = keys.slice(dragLeftCount)
         const displayed = buttonsByKey
         buttons = keys.map(key => displayed[key]).filter(button => button !== undefined)
     }
 
     function endDrag() {
         draggedKey = ""
-        dragLeftCount = -1
         presentButtons()
     }
 
@@ -629,9 +768,25 @@ Item {
             windowUpdate.start()
         Qt.callLater(taskbar.presentWorkspaceIfReady)
     }
-    onColumnOrderChanged: {
-        if (scrolling && ready && !windowUpdate.running)
-            windowUpdate.start()
+    onFloatingWorkspaceWindowsChanged: {
+        if (ready && !windowUpdate.running) windowUpdate.start()
+    }
+    onTileOrderChanged: {
+        if (ready && !windowUpdate.running) windowUpdate.start()
+        if (ready && tileOrder.length) Qt.callLater(taskbar.reorderExistingTiles)
+    }
+    // Pure permutations need no delayed native taskbar metadata.
+    function reorderExistingTiles() {
+        if (workspaceKey !== presentedWorkspace || draggedKey !== "" || !tileOrder.length
+            || aperture.panning || settings.grouping) return
+        const start = buttons.length - middleKeys.length - padKeys.length
+        const current = buttons.slice(0, start)
+        const live = current.filter(b => !b.windows[0]?.minimized)
+        const handles = new Set(live.map(b => b.windows[0]?.hwnd))
+        if (live.length !== tiledWorkspaceWindows.length || !tiledWorkspaceWindows.every(hwnd => handles.has(hwnd))) return
+        const sorted = orderTiledButtons(current, false)
+        if (sorted.some((b, i) => b.key !== current[i].key))
+            buttons = sorted.concat(buttons.slice(start))
     }
     onWorkspaceKeyChanged: {
         if (ready && workspaceKey !== "") {
@@ -639,7 +794,6 @@ Item {
             Qt.callLater(taskbar.presentWorkspaceIfReady)
         }
     }
-    onTiledWorkspaceKeyChanged: Qt.callLater(taskbar.presentWorkspaceIfReady)
     onViewportHwndsChanged: Qt.callLater(taskbar.refreshPresentedViewport)
     onButtonsChanged: sync()
     Component.onCompleted: {
@@ -649,13 +803,15 @@ Item {
     Component.onDestruction: previewPopup.dismiss()
 
     // A hidden widget takes no room on the bar, as its slot keeps the size it asks for
-    readonly property bool shown: !settings.hideWhenEmpty || buttons.length > 0
+    readonly property bool shown: !settings.hideWhenEmpty || (landing.mix > 0 ? paintWidth > 0 : buttons.length > 0)
+    readonly property real paintWidth: shownExtent + (landing.width - shownExtent) * landing.mix
+    clip: landing.mix > 0 && landing.mix < 1
 
     Rectangle {
         anchors.top: aperture.top
         anchors.bottom: aperture.bottom
-        x: aperture.x
-        width: aperture.width
+        x: landing.mix > 0 ? 0 : aperture.x
+        width: landing.mix > 0 ? taskbar.paintWidth : aperture.width
         anchors.topMargin: 3
         anchors.bottomMargin: 3
         radius: 9
@@ -665,19 +821,13 @@ Item {
         z: -1
     }
 
-    implicitWidth: !shown ? 0 : vertical ? bar.width : shownExtent
+    implicitWidth: !shown ? 0 : vertical ? bar.width : paintWidth
     implicitHeight: !shown ? 0 : vertical ? shownExtent : settings.iconSize + 12
 
     KomorebiWorkspacesModel {
         id: workspaceModel
         screenName: taskbar.bar.screenName
-        appIcons: ({ enabledActive: true, enabledPopulated: true, hideDuplicates: false })
-    }
-
-    KomorebiWorkspacesModel {
-        id: tiledWorkspaceModel
-        screenName: taskbar.bar.screenName
-        appIcons: ({ enabledActive: true, hideFloating: true, hideDuplicates: false })
+        appIcons: ({ enabledActive: true, enabledPopulated: true, hideDuplicates: false, scratchpad: true, windowOwners: true })
         trackViewport: true
     }
 
@@ -1011,6 +1161,7 @@ Item {
     // button, so the file can be dropped in it
     DropArea {
         id: dropArea
+        enabled: landing.mix === 0
 
         // The button a file is held over, by key
         property string fileOver: ""
@@ -1065,18 +1216,22 @@ Item {
     // always use the final layout, without retaining an old delegate or image.
     Item {
         id: aperture
+        visible: landing.mix < 1
+        enabled: landing.mix === 0
+        opacity: 1 - landing.mix
         objectName: "workspaceAperture"
         property real progress: 1
         property real originWidth: 0
+        property bool panning: false
         readonly property real targetWidth: taskbar.vertical ? taskbar.width : taskbar.shownExtent
         width: targetWidth + (originWidth - targetWidth) * (1 - progress) * (1 - progress)
         height: taskbar.vertical ? taskbar.shownExtent : taskbar.height
-        x: (targetWidth - width) / 2
+        x: landing.mix > 0 ? 0 : ((taskbar.vertical ? targetWidth : taskbar.paintWidth) - width) / 2
         clip: width < targetWidth
         NumberAnimation {
             id: arrive
             target: aperture; property: "progress"; from: 0; to: 1
-            duration: 135; easing.type: Easing.OutQuad
+            duration: 85; easing.type: Easing.OutQuad
         }
     }
 
@@ -1090,7 +1245,12 @@ Item {
                 || taskbar.renderedWorkspace !== workspaceModel.monitorIndex + ":" + (route >> 1))
                 return
             previewGuard.stop()
-            strip.departure = value === 10002 ? 0 : Math.min(1, value / 10000)
+            if (!aperture.panning && arrive.running) {
+                arrive.stop()
+                aperture.progress = 1
+            }
+            aperture.panning = value !== 10002
+            landing.follow(route, value)
             if (value === 10001)
                 previewGuard.start()
         }
@@ -1098,7 +1258,212 @@ Item {
     Timer {
         id: previewGuard
         interval: 500
-        onTriggered: strip.departure = 0
+        onTriggered: { landing.reset(); aperture.panning = false }
+    }
+
+    // Passive destination strip. Never bind an action to a predicted HWND.
+    // Build once per direction, using existing Komorebi icon URLs. The actual
+    // list, slots and click handlers only change on the confirmed snapshot.
+    Item {
+        id: landing
+        objectName: "workspaceLanding"
+        property var remembered: ({})
+        property int routeId: -1
+        property var entries: []
+        property int tileEnd: 0
+        property int padStart: 0
+        // One reversible smoothstep drives both lists and their common frame.
+        readonly property real cross: routeId < 0 ? 0 : Math.max(0, Math.min(1, (phase - 0.32) / 0.36))
+        readonly property real mix: cross * cross * (3 - 2 * cross)
+        property int first: -1
+        property int last: -1
+        readonly property int cell: taskbar.cellSize
+        readonly property int step: cell + taskbar.settings.spacing
+        readonly property var layout: {
+            const ids = entries.map((_, i) => i)
+            return taskbar.sectionLayout(ids, {}, new Set(ids.slice(padStart)),
+                new Set(ids.slice(tileEnd, padStart)), taskbar.settings.spacing,
+                taskbar.settings.sectionSpacing, cell)
+        }
+        width: layout.extent
+        height: taskbar.height
+        x: 0
+        visible: mix > 0
+        enabled: false
+        // Progress comes from the same DWM frame during drag and settling.
+        // A mirrored sine curve gives identical values on the way back.
+        property real phase: 0
+        readonly property real dim: (1 - Math.cos(2 * Math.PI * phase)) / 2
+        opacity: mix * (1 - 0.36 * dim)
+        readonly property real iconScale: 1 - 0.035 * dim
+
+        // Limit fast progress to one strip per 160 ms, with at most
+        // 60 ms of outstanding travel. Held input never schedules frames.
+        readonly property int sweepMs: 160
+        readonly property int lagMs: 60
+        property double stamp: -1
+        property real raw: 0
+        NumberAnimation {
+            id: finish
+            target: landing; property: "phase"; to: 1
+            onFinished: if (landing.routeId < 0) landing.phase = 0
+        }
+        function reset(committed = false) {
+            // A confirmed snapshot owns all interaction immediately. Allow
+            // only the remaining brightness/scale to follow the new icons.
+            if (!committed || !finish.running) {
+                finish.stop()
+                phase = 0
+            }
+            stamp = -1
+            raw = 0
+            routeId = -1
+            entries = []
+        }
+        function sample(progress, now) {
+            const dt = stamp < 0 ? 16 : Math.max(0, now - stamp)
+            stamp = now
+            if (progress === raw) return
+            if (progress < raw) {
+                // Retrace immediately, including reversals with outstanding lag.
+                phase = progress * (phase / raw)
+            } else {
+                const budget = Math.min(dt, 40) / sweepMs
+                const next = Math.min(progress, phase + budget)
+                phase = Math.max(progress - lagMs / sweepMs, next)
+            }
+            raw = progress
+        }
+        function follow(route, value) {
+            if (value === 10002 || (routeId >= 0 && route !== routeId))
+                reset()
+            if (value === 10002 || taskbar.settings.grouping || taskbar.settings.titles !== "never")
+                return
+            if (finish.running) {
+                if (routeId === route && value >= 10000) return
+                reset()
+            }
+            if (routeId !== route && value > 0)
+                prepare(route)
+            sample(Math.max(0, Math.min(1, value / 10000)), Date.now())
+            // Only an explicit commit may finish independently of the finger.
+            if (value === 10001 && phase < 1) {
+                finish.duration = Math.min(lagMs, Math.ceil((1 - phase) * sweepMs))
+                finish.start()
+            }
+        }
+        function prepare(route) {
+            if (taskbar.workspaceKey !== taskbar.renderedWorkspace) return
+            const src = route >> 1
+            const list = workspaceModel.workspaces
+            if (list.length < 2 || src >= list.length) return
+            const dest = (src + ((route & 1) ? 1 : -1) + list.length) % list.length
+            const desk = list.find(w => w.index === dest)
+            if (!desk || !desk.icons || desk.icons.some(i => !i.source)) return
+            const active = taskbar.buttons.find(b => b.windows.some(w => w.active && !w.minimized))?.windows[0]
+            remembered[src] = { focus: active?.hwnd, viewport: Array.from(taskbar.presentedViewportHwnds) }
+            const saved = remembered[dest]
+            const scrolling = desk.tile && desk.layout === "Scrolling" && !desk.monocle && !desk.maximized
+            const layers = taskbar.splitLayers(desk.icons)
+            const regular = icon => !taskbar.padByHwnd.has(icon.hwnd)
+            const tiles = layers.tiles.filter(regular)
+            const floats = layers.floats.filter(regular)
+            const known = new Set([...tiles, ...floats].map(i => i.hwnd))
+            const minimized = new Map()
+            function collect(rows) {
+                for (const b of rows) {
+                    for (const w of b.windows) {
+                        if (!w.minimized || known.has(w.hwnd) || taskbar.padByHwnd.has(w.hwnd)
+                            || !taskbar.onDesk(w.hwnd, dest)) continue
+                        minimized.set(w.hwnd, { hwnd: w.hwnd, source: w.icon || b.icon, minimized: true })
+                        known.add(w.hwnd)
+                    }
+                }
+            }
+            collect(taskbar.buttons)
+            collect(apps.apps)
+            collect(allScreens.apps)
+            const icons = taskbar.withMinimizedTiles(tiles, desk.minimizedTiles, hwnd => {
+                const icon = minimized.get(hwnd)
+                minimized.delete(hwnd)
+                return icon
+            })
+            const focus = tiles.find(i => i.hwnd === saved?.focus)
+            const floatFocused = floats.some(i => i.hwnd === saved?.focus)
+            const inView = new Set(scrolling ? saved?.viewport ?? []
+                : floatFocused ? [] : [focus?.hwnd ?? tiles[0]?.hwnd])
+            first = last = -1
+            for (let i = 0; i < icons.length; ++i) {
+                if (icons[i].minimized || !inView.has(icons[i].hwnd)) continue
+                if (first < 0) first = i
+                last = i
+            }
+            tileEnd = icons.length
+            icons.push(...floats.map(icon => ({hwnd: icon.hwnd, source: icon.source, floating: true})))
+            for (const icon of minimized.values()) icons.push(icon)
+            padStart = icons.length
+            for (const icon of taskbar.padIcons)
+                icons.push({ hwnd: icon.hwnd, source: icon.source, pad: true })
+            entries = icons
+            routeId = route
+        }
+        Rectangle {
+            visible: landing.first >= 0
+            x: landing.first * landing.step + (landing.cell - height) / 2
+            height: Math.min(taskbar.settings.iconSize + 8, landing.cell, parent.height)
+            width: Math.max(0, Math.min((landing.last - landing.first) * landing.step + height,
+                taskbar.paintedSections.right[0] - x))
+            anchors.verticalCenter: parent.verticalCenter
+            radius: taskbar.settings.buttonRadius
+            color: taskbar.settings.selectedColor
+            border.color: Qt.alpha(taskbar.settings.textColor, landing.last === landing.first ? 0 : 0.4)
+        }
+        PadFrame {
+            visible: landing.entries.length > landing.padStart
+            leftEdge: taskbar.paintedSections.left[2]
+            rightEdge: taskbar.paintedSections.right[2]
+        }
+        Repeater {
+            model: landing.entries
+            Image {
+                required property var modelData
+                required property int index
+                source: modelData.source
+                sourceSize: Qt.size(width, height)
+                width: taskbar.settings.iconSize
+                height: width
+                readonly property int section: index < landing.tileEnd ? 0 : index < landing.padStart ? 1 : 2
+                readonly property real slotX: (landing.layout.offsets[index] ?? 0)
+                    - landing.layout.left[section] + taskbar.paintedSections.left[section]
+                x: slotX + taskbar.settings.buttonPadding
+                scale: landing.iconScale
+                anchors.verticalCenter: parent.verticalCenter
+                opacity: (modelData.minimized ? 0.55 : modelData.pad ? 0.68 : 1)
+                    * taskbar.sectionOpacity(section, slotX, landing.cell)
+                FloatBadge { visible: modelData.floating === true }
+            }
+        }
+    }
+
+    // Two permanent separators. Blend their centres along with the shell,
+    // independent of delegate creation, icon scale and cross-fade opacity.
+    Repeater {
+        model: 2
+        Rectangle {
+            required property int index
+            readonly property real before: taskbar.layout.rules[index] ?? -1
+            readonly property real after: landing.layout.rules[index] ?? -1
+            readonly property real along: taskbar.paintedSections.rules[index]
+            opacity: before < 0 ? (after < 0 ? 0 : landing.mix) : after < 0 ? 1 - landing.mix : 1
+            visible: taskbar.draggedKey === "" && along >= 0 && opacity > 0
+                && (taskbar.vertical || (along < taskbar.paintWidth
+                    && (landing.mix > 0 || (along >= aperture.x && along <= aperture.x + aperture.width))))
+            x: taskbar.vertical ? (parent.width - width) / 2 : Math.floor(along)
+            y: taskbar.vertical ? Math.floor(along) : (parent.height - height) / 2
+            width: taskbar.vertical ? 16 : 1
+            height: taskbar.vertical ? 1 : 16
+            color: taskbar.theme.colors.border
+        }
     }
 
     // The buttons, each placed along the bar from the lengths of those before it
@@ -1107,25 +1472,21 @@ Item {
 
         objectName: "buttons"
         parent: aperture
-        x: -aperture.x
-        property real departure: 0
-        readonly property real reveal: aperture.progress * (1 - departure)
-        opacity: 0.61 + 0.39 * reveal
-        scale: 1 - (1 - reveal) * Math.min(0.035, 8 / Math.max(1, width))
+        x: (aperture.width - width) / 2
+        readonly property real reveal: aperture.progress * (1 - landing.dim)
+        opacity: 0.64 + 0.36 * reveal
+        scale: 1 - (1 - aperture.progress) * Math.min(0.035, 8 / Math.max(1, width))
         // The buttons shown, without those shrinking away
         readonly property int count: taskbar.buttons.length
 
         width: taskbar.vertical ? taskbar.width : taskbar.shownExtent
         height: taskbar.vertical ? taskbar.shownExtent : taskbar.height
 
-        Rectangle {
-            readonly property real along: taskbar.layout.dividerAt ?? 0
-            visible: taskbar.showGroupDivider
-            x: taskbar.vertical ? Math.round((parent.width - width) / 2) : Math.round(along)
-            y: taskbar.vertical ? Math.round(along) : Math.round((parent.height - height) / 2)
-            width: taskbar.vertical ? 16 : 1
-            height: taskbar.vertical ? 1 : 16
-            color: taskbar.theme.colors.border
+        PadFrame {
+            objectName: "scratchpadRegion"
+            visible: !taskbar.vertical && taskbar.layout.start >= 0
+            leftEdge: taskbar.paintedSections.left[2]
+            rightEdge: taskbar.paintedSections.right[2]
         }
 
         Rectangle {
@@ -1149,7 +1510,7 @@ Item {
                 let last = -Infinity
                 for (const key of keys) {
                     const offset = taskbar.offsets[key]
-                    const length = taskbar.lengths[key] ?? 0
+                    const length = taskbar.fixedCells ? taskbar.cellSize : (taskbar.lengths[key] ?? 0)
                     if (offset === undefined || length <= 0)
                         continue
                     const size = Math.min(taskbar.settings.iconSize + 8, length, strip.height)
@@ -1159,10 +1520,45 @@ Item {
                 return last > first ? Qt.rect(first, 0, last - first, 0) : Qt.rect(0, 0, 0, 0)
             }
 
-            visible: span.width > 0
-            x: span.x
+            // The two models can change during the same event. Commit one
+            // rectangle per turn and retarget from its current painted position.
+            property rect painted: Qt.rect(0, 0, 0, 0)
+            property string owner: ""
+            function place() {
+                const next = span
+                const workspace = taskbar.presentedWorkspace
+                const slide = taskbar.motion && owner === workspace && owner !== ""
+                    && painted.width > 0 && next.width > 0 && !aperture.panning
+                    && taskbar.workspaceKey === workspace && taskbar.draggedKey === ""
+                owner = workspace
+                if (slide && glide.running && glide.to.x === next.x && glide.to.width === next.width)
+                    return
+                glide.stop()
+                if (!slide || (next.x === painted.x && next.width === painted.width)) {
+                    painted = next
+                    return
+                }
+                glide.from = painted
+                glide.to = next
+                glide.start()
+            }
+            onSpanChanged: Qt.callLater(viewportFrame.place)
+            Component.onCompleted: Qt.callLater(viewportFrame.place)
+            Connections {
+                target: taskbar
+                function onPresentedWorkspaceChanged() { Qt.callLater(viewportFrame.place) }
+            }
+            PropertyAnimation {
+                id: glide
+                target: viewportFrame
+                property: "painted"
+                duration: 118
+                easing.type: Easing.OutCubic
+            }
+            visible: span.width > 0 && painted.width > 0
+            x: painted.x
             anchors.verticalCenter: parent.verticalCenter
-            width: span.width
+            width: Math.max(0, Math.min(painted.width, taskbar.paintedSections.right[0] - x))
             height: Math.min(taskbar.settings.iconSize + 8,
                              taskbar.settings.iconSize + 2 * taskbar.settings.buttonPadding, parent.height)
             radius: taskbar.settings.buttonRadius
@@ -1192,8 +1588,31 @@ Item {
                 readonly property bool active: activeWindow !== null && !activeWindow.minimized
                 readonly property bool flashing: windows.some(window => window.flashing)
                 readonly property bool minimized: running && windows.every(window => window.minimized)
-                readonly property bool floating: windows.some(window => !window.minimized
-                    && taskbar.floatingWorkspaceWindows.has(window.hwnd))
+                readonly property bool inPad: taskbar.padByHwnd.has(windows[0]?.hwnd)
+                readonly property bool parked: taskbar.padByHwnd.get(windows[0]?.hwnd)?.hidden === true
+                readonly property bool collapsed: inPad ? parked : (taskbar.minimizedByKey.get(key) ?? minimized)
+                onCollapsedChanged: {
+                    if (placedOnce && !leaving && !arrive.running && !aperture.panning
+                        && taskbar.workspaceKey === taskbar.renderedWorkspace)
+                        iconMotion.confirm(collapsed)
+                }
+                property real minimizePhase: !inPad && collapsed ? 1 : 0
+                Behavior on minimizePhase {
+                    enabled: taskbar.motion && button.placedOnce && !button.inPad && !button.leaving
+                        && !aperture.panning && !arrive.running && taskbar.draggedKey === ""
+                        && taskbar.workspaceKey === taskbar.renderedWorkspace
+                    NumberAnimation { duration: 160; easing.type: Easing.InOutQuad }
+                }
+                readonly property bool padFocused: inPad && taskbar.padHighlight(
+                    windows[0]?.hwnd, parked, taskbar.focusedHwnd) === 1
+                // Clear the previous background immediately, even on a rapid cycle.
+                property real padLevel: padFocused ? 1 : 0
+                Behavior on padLevel {
+                    enabled: button.padFocused && taskbar.motion && taskbar.ready && !aperture.panning
+                    NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+                }
+                readonly property bool floating: parked || windows.some(window => !window.minimized
+                    && taskbar.presentedFloats.has(window.hwnd))
                 // The window a title or click is about: the one in front, else the first
                 readonly property var window: activeWindow ?? windows[0] ?? null
                 readonly property bool titled: !taskbar.vertical && running
@@ -1209,6 +1628,11 @@ Item {
 
                 // Activates the window, cycles through a group's windows in turn, or starts a pinned app
                 function click() {
+                    iconMotion.play(inPad || active || collapsed ? Number(!collapsed) : -1)
+                    if (taskbar.padByHwnd.has(windows[0]?.hwnd)) {
+                        taskbar.summon(windows[0].hwnd)
+                        return
+                    }
                     if (!running) {
                         apps.launch(app.id)
                         return
@@ -1265,26 +1689,21 @@ Item {
                         settle.start()
                     else
                         displacement = 0
-                    if (reset && bounce.running) {
-                        bounce.stop()
-                        lift.y = 0
-                    }
+                    if (reset) iconMotion.cancel()
                 }
-                function launch() { bounce.restart() }
+                function launch() { iconMotion.play() }
                 NumberAnimation {
                     id: settle
                     target: button; property: "displacement"; to: 0
                     duration: taskbar.draggedKey === "" ? 120 : 95
                     easing.type: Easing.OutCubic
                 }
-                SequentialAnimation {
-                    id: bounce
-                    NumberAnimation { target: lift; property: "y"; to: -2.6; duration: 85; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: lift; property: "y"; to: 0; duration: 110; easing.type: Easing.InOutQuad }
-                }
-                property real along: taskbar.offsets[key] ?? 0
+                readonly property int section: taskbar.placement.pad.has(key) ? 2
+                    : taskbar.placement.middle.has(key) ? 1 : 0
+                property real along: (taskbar.offsets[key] ?? 0)
+                    + (landing.mix > 0 ? taskbar.paintedSections.left[section] - taskbar.layout.left[section] : 0)
                 property real size: length
-                x: taskbar.vertical ? 0 : along + displacement
+                x: taskbar.vertical ? 0 : along + (aperture.panning ? 0 : displacement)
                 y: taskbar.vertical ? along : 0
                 width: taskbar.vertical ? strip.width : size
                 height: taskbar.vertical ? size : strip.height
@@ -1295,7 +1714,8 @@ Item {
                 Accessible.onPressAction: click()
                 // The dragged button stays faint in the place it would be dropped
                 opacity: (taskbar.draggedKey === key ? 0.3 : 1) * shown
-                scale: 0.5 + shown / 2
+                    * taskbar.sectionOpacity(section, along, length)
+                scale: (0.5 + shown / 2) * landing.iconScale
 
                 Behavior on along {
                     enabled: taskbar.settings.animation && button.placedOnce
@@ -1335,26 +1755,27 @@ Item {
                 Drag.hotSpot: Qt.point(taskbar.settings.iconSize / 2, taskbar.settings.iconSize / 2)
                 Drag.onDragStarted: {
                     previewPopup.dismiss()
-                    taskbar.dragLeftCount = taskbar.layout.leftCount
                     taskbar.draggedKey = button.key
                 }
                 Drag.onDragFinished: taskbar.endDrag()
 
                 Rectangle {
                     anchors.centerIn: appIcon
-                    width: Math.min(appIcon.width + 8, button.width, button.height)
+                    width: button.inPad ? Math.max(0, Math.min(appIcon.width + 4, button.width - 6, button.height - 12))
+                        : Math.min(appIcon.width + 8, button.width, button.height)
                     height: width
                     radius: taskbar.settings.buttonRadius
                     // The viewport owns Scrolling tile highlights while Windows focus catches up.
                     color: button.flashing ? "transparent"
+                        : button.inPad ? Qt.alpha(taskbar.padColor, button.padFocused ? 0.26 * button.padLevel : 0)
                         : tap.pressed ? taskbar.settings.pressedColor
-                        : button.active && (taskbar.vertical || !taskbar.columnOrder.includes(button.activeWindow.hwnd))
+                        : button.active && (taskbar.vertical || !taskbar.scrolling || !taskbar.tileOrder.includes(button.activeWindow.hwnd))
                             && !(viewportFrame.visible && viewportFrame.keys.has(button.key))
                             ? taskbar.settings.selectedColor
                         : hover.hovered && taskbar.draggedKey === "" ? taskbar.settings.hoverColor : "transparent"
 
                     Behavior on color {
-                        enabled: taskbar.settings.animation
+                        enabled: !button.inPad && taskbar.settings.animation
                         ColorAnimation { duration: 120 }
                     }
 
@@ -1385,37 +1806,28 @@ Item {
                 // The icon keeps its place at the button's start, and the title beside it shows as the button grows
                 Image {
                     id: appIcon
-                    transform: Translate { id: lift }
+                    transform: CosmicIconMotion {
+                        id: iconMotion
+                        enabled: taskbar.motion && taskbar.draggedKey === "" && !aperture.panning && !button.leaving
+                    }
                     scale: !taskbar.motion || taskbar.draggedKey !== "" ? 1
                         : tap.pressed ? 0.92 : hover.hovered ? 1.06 : 1
                     Behavior on scale { enabled: button.placedOnce; NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
-                    Behavior on opacity {
-                        enabled: taskbar.motion && button.placedOnce && !arrive.running
-                        NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
-                    }
                     x: taskbar.vertical ? (parent.width - width) / 2 : taskbar.settings.buttonPadding
                     y: (parent.height - height) / 2
                     source: button.icon
-                    opacity: button.minimized ? 0.55 : 1
+                    opacity: button.inPad ? (button.parked ? 0.68 : 0.88 + 0.12 * button.padLevel) : 1 - 0.45 * button.minimizePhase
                     width: taskbar.settings.iconSize
                     height: taskbar.settings.iconSize
                     sourceSize: Qt.size(taskbar.settings.iconSize, taskbar.settings.iconSize)
                 }
 
-                Rectangle {
+                FloatBadge {
                     objectName: "floatingBadge"
-                    transform: Translate { y: lift.y }
-                    visible: button.floating
+                    transform: Translate { y: iconMotion.y }
+                    visible: button.floating && !button.inPad
                     anchors.right: appIcon.right
                     anchors.bottom: appIcon.bottom
-                    anchors.rightMargin: -2
-                    anchors.bottomMargin: -2
-                    width: 8
-                    height: 7
-                    radius: 1
-                    color: "#111213"
-                    border.width: 1
-                    border.color: taskbar.settings.textColor
                 }
 
                 Label {
@@ -1445,7 +1857,7 @@ Item {
                     objectName: "indicator"
                     readonly property real length: button.active || button.flashing ? 16 : 6
 
-                    visible: taskbar.settings.showIndicator && button.running
+                    visible: taskbar.settings.showIndicator && button.running && !button.inPad
                     x: taskbar.edge === "left" ? taskbar.settings.buttonMargin
                         : taskbar.edge === "right" ? parent.width - width - taskbar.settings.buttonMargin
                         : (parent.width - width) / 2
@@ -1454,7 +1866,7 @@ Item {
                     height: taskbar.vertical ? length : 3
                     radius: 1.5
                     color: button.flashing ? taskbar.settings.attentionColor : button.active ? taskbar.settings.indicatorColor
-                        : Qt.alpha(taskbar.settings.textColor, button.minimized ? 0.35 : 0.55)
+                        : Qt.alpha(taskbar.settings.textColor, 0.55 - 0.20 * button.minimizePhase)
 
                     Behavior on width {
                         enabled: taskbar.settings.animation
@@ -1492,7 +1904,7 @@ Item {
                 HoverHandler {
                     id: hover
 
-                    onHoveredChanged: previewPopup.hoverButton(button, hovered)
+                    onHoveredChanged: previewPopup.hoverButton(button, hovered && !button.parked)
                 }
 
                 TapHandler {
@@ -1503,6 +1915,7 @@ Item {
                         previewPopup.pressButton(button)
                         if (mouseButton === Qt.LeftButton)
                             button.click()
+                        else if (button.window?.synthetic) return
                         else if (mouseButton === Qt.RightButton)
                             taskbar.openMenu(button)
                         else if (taskbar.settings.middleClick === "launch")
@@ -1514,6 +1927,7 @@ Item {
 
                 DragHandler {
                     id: dragHandler
+                    enabled: !button.floating
 
                     target: null
                     acceptedButtons: Qt.LeftButton

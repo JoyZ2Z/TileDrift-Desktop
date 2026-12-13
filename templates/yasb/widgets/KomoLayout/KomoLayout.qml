@@ -46,7 +46,12 @@ CosmicButton {
         return layouts.find(item => item.type.replace(/-/g, "") === key)?.short || workspace.layout
     }
     Accessible.name: "Komorebi layout " + text
-    onClicked: menu.popup(0, height + 5)
+    onClicked: {
+        if (menu.visible)
+            menu.close()
+        else
+            menu.popup(0, height + 5)
+    }
     TapHandler {
         acceptedButtons: Qt.MiddleButton | Qt.RightButton
         onTapped: button.clicked()
@@ -62,6 +67,8 @@ CosmicButton {
 
     CosmicMenu {
         id: menu
+        parent: button
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         bar: button.bar
         width: 245
 

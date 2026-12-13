@@ -47,6 +47,35 @@ def deferred_sources(source_zip: Path):
                 text = text.replace(line, f"\nlazy from {module} import ")
             yield "services/" + target, text
 
+        # Windows reports package power in mW. Share the CPU worker, query
+        # and cleanup path. Missing RAPL support must not disable CPU usage.
+        cpu = source.read(prefix + "cpu/cpu_api.py").decode("utf-8").replace("\r\n", "\n")
+        monitor = source.read(prefix + "cpu/monitor.py").decode("utf-8").replace("\r\n", "\n")
+        edits = {
+            "\n    cores_logical: int\n": "\n    cores_logical: int\n    package_watts: float = 0.0\n",
+            "    _counter_perf: wintypes.HANDLE | None = None":
+                "    _counter_perf: wintypes.HANDLE | None = None\n    _package: wintypes.HANDLE | None = None",
+            "            # Initial data collection": r"""            package = wintypes.HANDLE()
+            if pdh.PdhAddEnglishCounterW(
+                cls._query, r"\Energy Meter(RAPL_Package0_PKG)\Power", None, byref(package)
+            ) == 0:
+                cls._package = package
+
+            # Initial data collection""",
+            "        cls._counter_perf = None": "        cls._counter_perf = None\n        cls._package = None",
+            "                percent_per_core=per_core,":
+                "                percent_per_core=per_core,\n                package_watts=cls._get_counter_double(cls._package) / 1000.0,",
+        }
+        for marker, replacement in edits.items():
+            if cpu.count(marker) != 1:
+                raise ValueError(f"Unexpected CPU provider: {marker}")
+            cpu = cpu.replace(marker, replacement)
+        marker = '        "cores":'
+        if monitor.count(marker) != 1:
+            raise ValueError("Unexpected CPU monitor")
+        yield "services/cpu/cpu_api", cpu
+        yield "services/cpu/monitor", monitor.replace(marker, '        "packageWatts": data.package_watts,\n' + marker)
+
         # Reuse the existing Qt native event filter and only notify the bar
         # targeted by the WM. No global input hook or per-frame state queries.
         bar = prefix.removesuffix("services/") + "bar/"
@@ -64,7 +93,34 @@ def deferred_sources(source_zip: Path):
                         bar.workspacePan.emit(msg.wParam, msg.lParam)
                 elif msg.message == WM_TASKBARCREATED:""")
         yield "bar/appbar", appbar
-        yield "bar/window", window.replace(signal, signal + "\n    workspacePan = pyqtSignal(int, int)")
+        # The shell URI opens only. Send the native toggle once, in the GUI
+        # process, without invoking PowerShell or keeping a second state flag.
+        yield "bar/window", window.replace(signal, signal + """
+    workspacePan = pyqtSignal(int, int)
+
+    @pyqtSlot()
+    def toggleQuickSettings(self):
+        from core.utils.win32.bindings.user32 import GetAsyncKeyState, SendInput
+        from core.utils.win32.constants import INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_LWIN
+        from core.utils.win32.structs import INPUT
+
+        # Do not release a physical modifier or turn a modified click into another shortcut.
+        if any(GetAsyncKeyState(vk) & 0x8000 for vk in (0x10, 0x11, 0x12, VK_LWIN, 0x5C, 0x41)):
+            return
+        ext, up = KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP
+        events = (INPUT * 4)()
+        for event, (key, flags) in zip(events, ((VK_LWIN, ext), (0x41, 0), (0x41, up), (VK_LWIN, ext | up))):
+            event.type = INPUT_KEYBOARD
+            event.ki.wVk = key
+            event.ki.dwFlags = flags
+        sent = SendInput(events)
+        if 0 < sent < 4:
+            # Release only keys whose down event was inserted.
+            releases = events[2:] if sent == 2 else events[3:]
+            SendInput((INPUT * len(releases))(*releases))
+        if sent != 4:
+            logging.warning("Quick Settings received %s/4 input events", sent)
+""")
 
 
 def patch_library(library: Path, patch_source: Path, source_zip: Path | None = None) -> None:

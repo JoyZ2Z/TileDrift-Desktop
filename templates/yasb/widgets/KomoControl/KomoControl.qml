@@ -14,6 +14,10 @@ CosmicButton {
     font.family: "CaskaydiaCove NFP"
     font.pixelSize: 16
     onClicked: {
+        if (menu.visible) {
+            menu.close()
+            return
+        }
         if (!version.output && !version.running)
             version.run()
         menu.open()
@@ -46,6 +50,9 @@ CosmicButton {
             border.color: command.visualFocus ? command.accent : "#414356"
         }
         contentItem: Item {
+            scale: !feedbackMotion ? 1 : command.down ? 0.95 : command.hovered && command.enabled ? 1.025 : 1
+            readonly property bool feedbackMotion: Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
+            Behavior on scale { NumberAnimation { duration: 80; easing.type: Easing.OutCubic } }
             opacity: command.enabled ? 1 : 0.48
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -73,6 +80,8 @@ CosmicButton {
 
     Popup {
         id: menu
+        parent: button
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         objectName: "commandPopup"
         popupType: Popup.Window
         x: Math.round((button.width - width) / 2)

@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Controls
 import Yasb
 import Yasb.Bar
+import "../../shared"
 import "../../shared/monitors"
 import Yasb.Themes
 
@@ -116,8 +117,20 @@ Item {
         onDataChanged: memory.history = [...memory.history, monitor.data.virtual.percent].slice(-60)
     }
 
+    CosmicFeedback {
+        id: feedback
+        anchors.fill: parent
+        anchors.topMargin: 3
+        anchors.bottomMargin: 3
+        hot: monitorHit.containsMouse && monitorHit.enabled
+        held: monitorHit.pressed
+        tint: Qt.alpha(memory.theme.colors.hover, 1)
+    }
+
     Row {
         id: row
+        // Keep the click target, popup anchor, and reserved text width fixed.
+        scale: feedback.motion ? 1 + 0.35 * (feedback.zoom - 1) : 1
 
         height: parent.height
         spacing: 4
@@ -158,6 +171,8 @@ Item {
     }
 
     MouseArea {
+        id: monitorHit
+        hoverEnabled: true
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         cursorShape: Qt.PointingHandCursor

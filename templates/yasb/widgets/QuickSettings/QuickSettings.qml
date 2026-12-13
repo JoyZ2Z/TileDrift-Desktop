@@ -9,9 +9,17 @@ CosmicButton {
     Accessible.name: "Quick Settings"
     font.family: "Segoe Fluent Icons"
     font.pixelSize: 16
-    onClicked: quick.run()
+    onClicked: {
+        const host = button.Window.window
+        if (host && typeof host.toggleQuickSettings === "function")
+            host.toggleQuickSettings()
+        else if (!quick.running)
+            quick.run()
+    }
 
+    secondaryDown: rightTap.pressed
     TapHandler {
+        id: rightTap
         acceptedButtons: Qt.RightButton
         onTapped: Qt.openUrlExternally("ms-settings:")
     }

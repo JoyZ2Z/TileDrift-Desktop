@@ -21,7 +21,11 @@ try {
     $blocked = $false
     try { Assert-DesktopPayload -Root $check }
     catch {
-        $blocked = $_.Exception.Message.Contains('save-komorebi-window-modes.ps1') -and
+        $blocked = $_.Exception.Message.Contains('AltResize.ahk') -and
+            $_.Exception.Message.Contains('CosmicMonitor.qml') -and
+            $_.Exception.Message.Contains('CosmicFeedback.qml') -and
+            $_.Exception.Message.Contains('CosmicIconMotion.qml') -and
+            $_.Exception.Message.Contains('save-komorebi-window-modes.ps1') -and
             $_.Exception.Message.Contains('komorebic-no-console.exe') -and
             $_.Exception.Message.Contains('profiles/yasb/config.yaml')
     }

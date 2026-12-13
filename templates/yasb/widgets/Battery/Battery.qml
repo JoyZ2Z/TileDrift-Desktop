@@ -4,6 +4,7 @@ import QtQuick.Controls
 import Yasb
 import Yasb.Bar
 import Yasb.Themes
+import "../../shared"
 import "../../shared/monitors"
 
 Item {
@@ -150,8 +151,30 @@ Item {
         updateInterval: battery.settings.updateInterval
     }
 
+    CosmicFeedback {
+        id: feedback
+        // The slot reserves the longest reading. Fit the hover surface to
+        // the actual right-aligned text, with equal padding on both sides.
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        x: row.x + barLabel.x + barLabel.width - barLabel.contentWidth - 3
+        width: barLabel.contentWidth + 6
+        anchors.topMargin: 3
+        anchors.bottomMargin: 3
+        hot: monitorHit.containsMouse && monitorHit.enabled
+        held: monitorHit.pressed
+        tint: Qt.alpha(battery.theme.colors.hover, 1)
+    }
+
     Row {
         id: row
+        // Keep the click target, popup anchor, and reserved text width fixed.
+        transform: Scale {
+            origin.x: feedback.x + feedback.width / 2
+            origin.y: row.height / 2
+            xScale: feedback.motion ? 1 + 0.35 * (feedback.zoom - 1) : 1
+            yScale: xScale
+        }
 
         height: parent.height
         spacing: 4
@@ -220,6 +243,8 @@ Item {
     }
 
     MouseArea {
+        id: monitorHit
+        hoverEnabled: true
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         enabled: monitor.available
@@ -245,7 +270,7 @@ Item {
         detail: battery.info.charging && battery.info.rate !== 0 ? "Charging"
             : battery.pluggedIn ? "Plugged in" : "On battery"
         stats: visible ? [
-            ["Power", battery.format("{power}")],
+            ["Battery power", battery.format("{power}")],
             battery.timeRemaining() === "N/A" && battery.info.fullCapacity >= 1000
                 ? ["Full capacity", battery.metric(battery.info.fullCapacity / 1000, 1, " Wh")]
                 : ["Time remaining", battery.timeRemaining()],
