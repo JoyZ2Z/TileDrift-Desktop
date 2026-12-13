@@ -137,6 +137,53 @@ internal static class KomorebiStartup
         }
     }
 
+    private static string FindAutoHotkey()
+    {
+        foreach (var root in new[] {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs")
+        }) {
+            string path = Path.Combine(root, @"AutoHotkey\v2\AutoHotkey64.exe");
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
+
+    // Optional dependency, scoped to this installation and daemon. Never stop by name.
+    private static Process StartDesktopHotkeys(int daemonId)
+    {
+        try {
+            string exe = FindAutoHotkey();
+            string script = Path.Combine(Runtime, "AltResize.ahk");
+            if (exe == null || !File.Exists(script)) {
+                Log("Desktop hotkeys unavailable: missing AutoHotkey v2 or AltResize.ahk");
+                return null;
+            }
+            return Process.Start(new ProcessStartInfo(exe,
+                "/restart /ErrorStdOut \"" + script + "\" " + daemonId) {
+                WorkingDirectory = Runtime, UseShellExecute = false, CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            });
+        }
+        catch (Exception e) { Log("Desktop hotkeys unavailable: " + e.Message); return null; }
+    }
+
+    private static void StopDesktopHotkeys(Process child)
+    {
+        if (child == null) return;
+        using (child) {
+            try {
+                // The dedicated script owns no data or pending writes. Kill only the process
+                // handle returned by our own Start, never other scripts sharing this interpreter.
+                if (!child.HasExited) {
+                    child.Kill();
+                    if (!child.WaitForExit(1500)) Log("Desktop hotkey exit timed out");
+                }
+            } catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception e) { Log("Desktop hotkeys: " + e.Message); }
+        }
+    }
+
     private static int Main()
     {
         try
@@ -196,15 +243,34 @@ internal static class KomorebiStartup
                 using (var bridgeExit = new ProcessExit(bridge))
                 {
                     var keys = OpenProcess(ids[1], "whkd");
+                    Process hotkeys = null;
                     try
                     {
                         Log("Ready: " + string.Join(",", ids));
+                        hotkeys = StartDesktopHotkeys(daemon.Id);
+                        bool restartedScript = false;
                         var lastRecovery = Stopwatch.StartNew();
                         bool recoveredHotkeys = false;
                         for (;;)
                         {
                             using (var keysExit = new ProcessExit(keys))
-                                reason = WaitHandle.WaitAny(new WaitHandle[] { restore, halt, daemonExit, bridgeExit, reload, keysExit }, delayed.TimeoutMs());
+                            using (var scriptExit = hotkeys == null ? null : new ProcessExit(hotkeys)) {
+                                var signals = new WaitHandle[] { restore, halt, daemonExit, bridgeExit, reload, keysExit, scriptExit };
+                                if (scriptExit == null) Array.Resize(ref signals, 6);
+                                reason = WaitHandle.WaitAny(signals, delayed.TimeoutMs());
+                            }
+                            if (reason == 6) {
+                                int code = hotkeys.ExitCode;
+                                hotkeys.Dispose();
+                                hotkeys = null;
+                                Log("Desktop hotkeys exited: " + code);
+                                // Honor an explicit exit. Allow one recovery for an abnormal exit.
+                                if (code != 0 && !restartedScript) {
+                                    restartedScript = true;
+                                    hotkeys = StartDesktopHotkeys(daemon.Id);
+                                }
+                                continue;
+                            }
                             if (reason == WaitHandle.WaitTimeout) { delayed.RunDue(); continue; }
                             if (reason < 2) break;
                             if (reason < 4) throw new InvalidOperationException(reason == 2 ? "Komorebi exited" : "Touchpad bridge exited");
@@ -218,7 +284,7 @@ internal static class KomorebiStartup
                             if (recoveredHotkeys) lastRecovery.Restart();
                         }
                     }
-                    finally { keys.Dispose(); }
+                    finally { StopDesktopHotkeys(hotkeys); keys.Dispose(); }
                 }
                 started = false;
                 return CompleteStop(reason);
@@ -437,8 +503,16 @@ internal static class KomorebiStartup
 #else
         string directory = Path.GetFullPath(Path.Combine(Runtime, "..", "logs"));
 #endif
-        Directory.CreateDirectory(directory);
-        File.AppendAllText(Path.Combine(directory, "task-launcher.log"), DateTimeOffset.Now.ToString("o") + " " + message + Environment.NewLine);
+        try {
+            Directory.CreateDirectory(directory);
+            string path = Path.Combine(directory, "task-launcher.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024) {
+                File.Copy(path, path + ".previous", true);
+                File.WriteAllText(path, "");
+            }
+            File.AppendAllText(path, DateTimeOffset.Now.ToString("o") + " " + message + Environment.NewLine);
+        } catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private sealed class ProcessExit : WaitHandle

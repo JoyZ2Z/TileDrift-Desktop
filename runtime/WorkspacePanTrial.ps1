@@ -120,8 +120,9 @@ try {
             $state = Invoke-HiddenProgram $cli @('state') -TimeoutMs 1000 | ConvertFrom-Json
             $ready = $state.monitors.elements.Count -gt 0
         } catch {
-            Start-Sleep -Milliseconds 150
+            $ready = $false
         }
+        if (!$ready) { Start-Sleep -Milliseconds 150 }
     } until ($ready -or [DateTime]::UtcNow -ge $deadline)
     if (!$ready) { throw 'Komorebi did not respond on its control socket.' }
 

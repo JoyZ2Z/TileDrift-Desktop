@@ -45,7 +45,7 @@ if ($shouldRegister) {
 $stage = Join-Path $parent ('kd-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 $cache = Join-Path $parent 'KomoDesk-build-cache'
 $null = New-Item -ItemType Directory -Path "$stage/runtime/bin","$stage/profiles","$stage/scripts","$stage/yasb/app","$stage/fonts" -Force
-Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/KomorebiStartup.cs","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/Start-Yasb.ps1","$PSScriptRoot/runtime/FocusScrollingColumn.ps1" -Destination "$stage/runtime"
+Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/KomorebiStartup.cs","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/Start-Yasb.ps1","$PSScriptRoot/runtime/FocusScrollingColumn.ps1","$PSScriptRoot/runtime/AltResize.ahk" -Destination "$stage/runtime"
 Copy-Item -LiteralPath "$PSScriptRoot/scripts/Native.ps1" -Destination "$stage/scripts"
 Copy-Item -LiteralPath "$PSScriptRoot/templates/windows-touchpad.json" -Destination "$stage/profiles"
 try {
