@@ -52,6 +52,7 @@ Item {
                         anchors.centerIn: parent
                         width: 16
                         height: 16
+                        asynchronous: true
                         source: button.modelData.icon
                         fillMode: Image.PreserveAspectFit
                         mipmap: true

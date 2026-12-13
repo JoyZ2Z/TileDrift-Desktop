@@ -1817,7 +1817,8 @@ Item {
                     y: (parent.height - height) / 2
                     visible: !taskbar.vertical && taskbar.settings.titles !== "never"
                     width: Math.min(implicitWidth, taskbar.settings.titleMaxWidth)
-                    text: button.window?.title ?? ""
+                    // Invisible text still measures glyphs and resolves fallback fonts.
+                    text: taskbar.settings.titles === "never" || taskbar.vertical ? "" : (button.window?.title ?? "")
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     color: taskbar.settings.textColor
@@ -1914,11 +1915,13 @@ Item {
 
                 ToolTip {
                     popupType: Popup.Window
-                    visible: taskbar.settings.tooltip && hover.hovered && taskbar.draggedKey === "" && taskbar.menu === null
+                    readonly property bool requested: taskbar.settings.tooltip && hover.hovered
+                        && taskbar.draggedKey === "" && taskbar.menu === null
                         && !(taskbar.settings.preview && button.running)
+                    visible: requested
                     delay: 500
-                    text: button.running ? button.windows.map(window => window.title).join("\n")
-                        : (button.app?.name ?? "")
+                    text: !requested && !visible ? "" : button.running
+                        ? button.windows.map(window => window.title).join("\n") : (button.app?.name ?? "")
                     // Away from the bar's edge
                     y: taskbar.edge === "bottom" ? -implicitHeight - 6 : button.height + 6
                 }

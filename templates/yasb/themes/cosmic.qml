@@ -22,12 +22,16 @@ Theme {
         font.weight: Font.DemiBold
         iconFont.pixelSize: 16
     }
+    // All popup surfaces share a size-independent fade.
     popup {
+        openDuration: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 0 : 140
+        closeDuration: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 0 : 90
         background: Qt.alpha(colors.background, 0.8)
         border: colors.border
         font.family: "Segoe UI Variable"
     }
     menu {
+        openDuration: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 0 : 140
         background: "#20202b"
         border: colors.border
         font.family: "Segoe UI Variable"

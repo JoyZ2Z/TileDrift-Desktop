@@ -78,7 +78,11 @@ Item {
 
     CosmicFeedback {
         id: feedback
-        anchors.fill: parent
+        // Center on the actual readout, without taking space from its neighbours.
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(parent.width + 4, barLabel.contentWidth + 10)
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
         anchors.topMargin: 3
         anchors.bottomMargin: 3
         hot: monitorHit.containsMouse && monitorHit.enabled
@@ -89,7 +93,12 @@ Item {
     Row {
         id: row
         // Keep the click target, popup anchor, and reserved text width fixed.
-        scale: feedback.motion ? 1 + 0.35 * (feedback.zoom - 1) : 1
+        transform: Scale {
+            origin.x: row.width / 2
+            origin.y: row.height / 2
+            xScale: feedback.zoomFor(barLabel.contentWidth)
+            yScale: feedback.zoomY
+        }
 
         height: parent.height
         spacing: 4
@@ -107,7 +116,10 @@ Item {
 
         Label {
             objectName: "label"
+            id: barLabel
             width: 72
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 13
             horizontalAlignment: Text.AlignHCenter
             anchors.verticalCenter: parent.verticalCenter
             visible: text !== ""

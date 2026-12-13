@@ -46,7 +46,6 @@ Item {
         // How dark the screen gets behind the menu, 0 to 1; it is also blurred when the bar has a backdrop
         property real dim: 0.4
         // Fade in and out, in milliseconds
-        property int animationDuration: 200
         // The icon on the bar takes the theme's text colour unless the widget file sets it
         property color textColor: theme.colors.text
         // Text and icons on the full-screen menu, which is always over a darkened screen
@@ -141,13 +140,19 @@ Item {
         id: power
     }
 
+    CosmicFeedback {
+        id: powerFeedback
+        anchors.centerIn: parent
+        height: 28
+        width: parent.width
+        hot: powerHit.containsMouse
+        held: powerHit.pressed
+        tint: Qt.alpha(powerMenu.theme.colors.hover, 1)
+    }
     Text {
         anchors.centerIn: parent
         text: powerMenu.settings.icon
-        transform: CosmicIconMotion { id: iconMotion }
-        scale: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 1
-            : powerHit.pressed ? 0.92 : powerHit.containsMouse ? 1.06 : 1
-        Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
+        scale: powerFeedback.zoomFor(contentWidth)
         color: powerMenu.settings.textColor
         font.family: powerMenu.settings.iconFont.family
         font.weight: powerMenu.settings.iconFont.weight
@@ -160,7 +165,7 @@ Item {
         hoverEnabled: true
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
-        onClicked: { iconMotion.play(); powerMenu.open() }
+        onClicked: powerMenu.open()
     }
 
     Component {
@@ -215,7 +220,7 @@ Item {
                 target: window
                 property: "reveal"
                 to: 1
-                duration: powerMenu.settings.animationDuration
+                duration: powerMenu.theme.popup.openDuration
                 easing.type: Easing.OutCubic
             }
 
@@ -226,7 +231,7 @@ Item {
                     target: window
                     property: "reveal"
                     to: 0
-                    duration: powerMenu.settings.animationDuration
+                    duration: powerMenu.theme.popup.closeDuration
                     easing.type: Easing.InCubic
                 }
 
@@ -269,7 +274,6 @@ Item {
                     anchors.centerIn: parent
                     spacing: 48
                     opacity: window.reveal
-                    scale: 0.86 + 0.14 * window.reveal
 
                     Column {
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -399,21 +403,24 @@ Item {
                                 Keys.onLeftPressed: nextItemInFocusChain(false)?.forceActiveFocus(Qt.BacktabFocusReason)
 
                                 contentItem: Item {
-                                    Rectangle {
+                                    CosmicFeedback {
                                         id: disc
 
                                         anchors.horizontalCenter: parent.horizontalCenter
                                         width: 88
                                         height: 88
                                         radius: 44
-                                        color: Qt.alpha(powerMenu.settings.menuColor, button.pressed ? 0.24
-                                            : button.hovered || button.visualFocus ? 0.18 : 0.08)
+                                        resting: Qt.alpha(powerMenu.settings.menuColor, 0.08)
+                                        tint: powerMenu.settings.menuColor
+                                        hot: button.hovered || button.visualFocus
+                                        held: button.down
                                         border.width: button.visualFocus ? 2 : 1
                                         border.color: Qt.alpha(powerMenu.settings.menuColor, button.visualFocus ? 0.28 : 0.014)
 
                                         Text {
                                             anchors.centerIn: parent
                                             text: powerMenu.buttonIcon(button.modelData.action)
+                                            scale: disc.zoomFor(contentWidth)
                                             color: powerMenu.settings.menuColor
                                             font.family: powerMenu.settings.popupIconFont.family
                                             font.weight: powerMenu.settings.popupIconFont.weight

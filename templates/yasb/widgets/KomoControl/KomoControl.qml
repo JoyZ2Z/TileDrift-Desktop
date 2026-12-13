@@ -41,18 +41,18 @@ CosmicButton {
         width: 88; height: 78
         hoverEnabled: true
         Accessible.name: text
-        background: Rectangle {
+        background: CosmicFeedback {
+            id: commandFeedback
             radius: 10
-            color: command.down ? Qt.alpha(command.accent, 0.24)
-                : command.hovered && command.enabled || command.visualFocus ? Qt.alpha(command.accent, 0.14)
-                : "#2c2d3c"
+            resting: "#2c2d3c"
+            tint: command.accent
+            hot: command.enabled && (command.hovered || command.visualFocus)
+            held: command.enabled && command.down
             border.width: 1
             border.color: command.visualFocus ? command.accent : "#414356"
         }
         contentItem: Item {
-            scale: !feedbackMotion ? 1 : command.down ? 0.95 : command.hovered && command.enabled ? 1.025 : 1
-            readonly property bool feedbackMotion: Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
-            Behavior on scale { NumberAnimation { duration: 80; easing.type: Easing.OutCubic } }
+            scale: commandFeedback.zoomFor(width)
             opacity: command.enabled ? 1 : 0.48
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -61,11 +61,6 @@ CosmicButton {
                 text: command.glyph
                 font.family: "Segoe Fluent Icons"; font.pixelSize: 21
                 color: command.accent
-                scale: command.down ? 0.93 : command.hovered && command.enabled ? 1.06 : 1
-                Behavior on scale {
-                    enabled: Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
-                    NumberAnimation { duration: 85; easing.type: Easing.OutCubic }
-                }
             }
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -93,9 +88,12 @@ CosmicButton {
         enter: Transition {
             NumberAnimation {
                 property: "opacity"; from: 0; to: 1
-                duration: Qt.styleHints.accessibility.motionPreference === Qt.ReducedMotion ? 0 : 115
+                duration: button.bar.theme.popup.openDuration
                 easing.type: Easing.OutCubic
             }
+        }
+        exit: Transition {
+            NumberAnimation { property: "opacity"; to: 0; duration: button.bar.theme.popup.closeDuration; easing.type: Easing.InCubic }
         }
         contentItem: Item {
             Text {

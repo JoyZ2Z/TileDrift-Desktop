@@ -65,8 +65,8 @@ Item {
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
-        property int popupOpenDuration: 80
-        property int popupCloseDuration: 80
+        property int popupOpenDuration: theme.popup.openDuration
+        property int popupCloseDuration: theme.popup.closeDuration
         // The right-click menu: the theme's, unless set here
         property color menuColor: theme.menu.background
         property color menuBorderColor: theme.menu.border
@@ -283,7 +283,7 @@ Item {
         opacity: Drag.active ? 0.3 : 1
         Accessible.role: Accessible.Button
         Accessible.name: tip
-        Accessible.onPressAction: { iconMotion.play(); tray.click(iconId, Qt.LeftButton) }
+        Accessible.onPressAction: tray.click(iconId, Qt.LeftButton)
 
         Drag.active: dragHandler.active
         Drag.dragType: Drag.Automatic
@@ -296,17 +296,14 @@ Item {
         Drag.onDragStarted: systray.dragging = true
         Drag.onDragFinished: systray.dragging = false
 
-        Rectangle {
+        CosmicFeedback {
+            id: iconFeedback
             anchors.fill: parent
             radius: button.hoverRadius
-            Behavior on color { enabled: systray.motion; ColorAnimation { duration: 85 } }
-            color: {
-                if (button.dragOver)
-                    return Qt.alpha(systray.settings.popupTextColor, 0.16)
-                if (hover.hovered && !systray.dragging)
-                    return button.hoverColor
-                return "transparent"
-            }
+            hot: hover.hovered && !systray.dragging
+            held: tap.pressed && !systray.dragging
+            resting: button.dragOver ? Qt.alpha(systray.settings.popupTextColor, 0.16) : "transparent"
+            tint: Qt.alpha(button.hoverColor, 1)
         }
 
         Image {
@@ -315,9 +312,7 @@ Item {
             height: systray.settings.iconSize
             sourceSize: Qt.size(width, height)
             source: button.source
-            transform: CosmicIconMotion { id: iconMotion; enabled: systray.motion && !systray.dragging }
-            scale: !systray.motion || systray.dragging ? 1 : tap.pressed ? 0.92 : hover.hovered ? 1.06 : 1
-            Behavior on scale { NumberAnimation { duration: 85; easing.type: Easing.OutCubic } }
+            scale: systray.dragging ? 1 : iconFeedback.zoomFor(width)
             smooth: true
         }
 
@@ -331,7 +326,6 @@ Item {
             acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
             onTapped: (point, mouseButton) => {
                 const leftClick = mouseButton === Qt.LeftButton
-                if (leftClick && !(tap.point.modifiers & systray.pinKey)) iconMotion.play()
                 if (leftClick && (tap.point.modifiers & systray.pinKey))
                     tray.togglePinned(button.iconId)
                 else if (leftClick && tap.tapCount === 2)
@@ -372,24 +366,23 @@ Item {
         Accessible.role: Accessible.Button
         Accessible.name: popup.visible ? "Hide more icons" : "Show more icons"
         function activateToggle() {
-            if (showsLabel) labelMotion.play()
-            else chevronMotion.play()
             systray.togglePopup()
         }
         Accessible.onPressAction: activateToggle()
 
         CosmicFeedback {
             id: trayFeedback
-            anchors.fill: parent
+            anchors.centerIn: parent
+            width: parent.width
+            height: 28
             hot: toggleHover.hovered
             held: trayTap.pressed
-            tint: systray.settings.textColor
+            tint: Qt.alpha(systray.theme.colors.hover, 1)
         }
 
         Label {
             id: labelText
-            transform: CosmicIconMotion { id: labelMotion; enabled: systray.motion }
-            scale: trayFeedback.zoom
+            scale: trayFeedback.zoomFor(contentWidth)
 
             anchors.centerIn: parent
             visible: toggle.showsLabel
@@ -401,9 +394,8 @@ Item {
 
         Text {
             anchors.centerIn: parent
-            transform: CosmicIconMotion { id: chevronMotion; enabled: systray.motion }
             visible: !toggle.showsLabel
-            scale: trayFeedback.zoom
+            scale: trayFeedback.zoomFor(contentWidth)
             text: systray.settings.chevronIcon
             color: systray.settings.textColor
             font.family: systray.settings.iconFont.family
@@ -414,11 +406,6 @@ Item {
             rotation: {
                 const away = { top: 0, bottom: 180, left: -90, right: 90 }[systray.edge]
                 return popup.visible ? away + 180 : away
-            }
-
-            Behavior on rotation {
-                enabled: systray.motion
-                NumberAnimation { duration: 105; easing.type: Easing.OutCubic }
             }
         }
 
@@ -559,21 +546,20 @@ Item {
                 Keys.onSpacePressed: popup.moreExpanded = !popup.moreExpanded
                 Keys.onReturnPressed: popup.moreExpanded = !popup.moreExpanded
 
-                Rectangle {
+                CosmicFeedback {
+                    id: moreFeedback
                     anchors.fill: parent
                     radius: 9
-                    Behavior on color { enabled: systray.motion; ColorAnimation { duration: 85 } }
-                    color: moreHover.hovered || moreToggle.activeFocus ? Qt.rgba(1, 1, 1, 0.14) : "transparent"
+                    hot: moreHover.hovered || moreToggle.activeFocus
+                    held: moreTap.pressed
+                    tint: systray.settings.popupTextColor
                 }
 
                 Text {
                     anchors.centerIn: parent
                     text: "\ue712"
                     rotation: popup.moreExpanded ? 90 : 0
-                    Behavior on rotation {
-                        enabled: systray.motion && popup.visible
-                        NumberAnimation { duration: 128; easing.type: Easing.OutCubic }
-                    }
+                    scale: moreFeedback.zoomFor(contentWidth)
                     font: systray.settings.font
                     color: systray.settings.popupTextColor
                 }
@@ -585,6 +571,7 @@ Item {
                 }
 
                 TapHandler {
+                    id: moreTap
                     onTapped: popup.moreExpanded = !popup.moreExpanded
                 }
             }
@@ -679,7 +666,7 @@ Item {
                     opacity: popup.showMore ? 1 : 0
                     Behavior on opacity {
                         enabled: systray.motion && popup.showMore
-                        NumberAnimation { duration: 115; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: systray.theme.popup.openDuration; easing.type: Easing.OutCubic }
                     }
 
                     visible: popup.showMore

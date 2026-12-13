@@ -10,8 +10,11 @@ import Yasb.Common
 import Yasb.Themes
 import "../../shared"
 
-Label {
+Control {
     id: clock
+    property string text: ""
+    Accessible.role: Accessible.StaticText
+    Accessible.name: text
 
     component Settings: QtObject {
         required property Theme theme
@@ -44,7 +47,10 @@ Label {
         property int popupOpenDuration: theme.popup.openDuration
         property int popupCloseDuration: theme.popup.closeDuration
         property font popupTitleFont
-        popupTitleFont.family: theme.popup.font.family
+        // The hidden calendar measures localised month and weekday labels at startup.
+        readonly property string calendarFamily: (locale || Qt.locale().name).startsWith("zh_CN")
+            ? "Microsoft YaHei UI" : theme.popup.font.family
+        popupTitleFont.family: calendarFamily
         popupTitleFont.pixelSize: 16
         popupTitleFont.weight: 600
         // The arrows that change the month, the weekday names and the week numbers
@@ -52,7 +58,7 @@ Label {
         arrowFont.family: theme.popup.font.family
         arrowFont.pixelSize: 18
         property font weekdayFont
-        weekdayFont.family: theme.popup.font.family
+        weekdayFont.family: calendarFamily
         weekdayFont.pixelSize: 11
         property font weekNumberFont
         weekNumberFont.family: theme.popup.font.family
@@ -124,13 +130,27 @@ Label {
         calendar.y = Math.round(py)
     }
 
-    // The theme's text colour, and the bar's font with the parts settings.font sets
-    color: Qt.lighter(theme.colors.success, 1 + 0.10 * clockFeedback.warmth + 0.16 * clockFeedback.pressure)
-    horizontalAlignment: Text.AlignHCenter
-    topPadding: 3
-    bottomPadding: 3
-    font: clock.settings.font
-    verticalAlignment: Text.AlignVCenter
+    // Transform only the caption. Keep the hit target and calendar anchor steady.
+    horizontalPadding: 7
+    leftInset: 2
+    rightInset: 2
+    verticalPadding: 3
+    topInset: 3
+    bottomInset: 3
+    contentItem: Label {
+        text: clock.text
+        font: clock.settings.font
+        color: clock.theme.colors.success
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        id: clockCaption
+        transform: Scale {
+            origin.x: clockCaption.width / 2
+            origin.y: clockCaption.height / 2
+            xScale: clockFeedback.zoomFor(clockCaption.contentWidth)
+            yScale: clockFeedback.zoomY
+        }
+    }
 
     Component.onCompleted: refresh()
     onActiveFormatChanged: refresh()
@@ -221,7 +241,6 @@ Label {
             border.width: 1
             border.color: clock.settings.popupBorderColor
             opacity: calendar.reveal
-            scale: 0.85 + calendar.reveal * 0.15
             transformOrigin: clock.edge === "bottom" ? Item.Bottom : Item.Top
 
             ColumnLayout {
@@ -242,18 +261,32 @@ Label {
                     Repeater {
                         model: [{ label: "<", offset: -1 }, { label: ">", offset: 1 }]
 
-                        delegate: Text {
+                        delegate: Item {
+                            id: navButton
                             required property var modelData
-
-                            text: modelData.label
-                            color: clock.settings.popupTextColor
-                            font: clock.settings.arrowFont
-                            leftPadding: 8
-                            rightPadding: 8
-
-                            MouseArea {
+                            implicitWidth: arrow.implicitWidth + 16
+                            implicitHeight: Math.max(24, arrow.implicitHeight)
+                            CosmicFeedback {
+                                id: navFeedback
                                 anchors.fill: parent
-                                onClicked: calendar.showMonth(parent.modelData.offset)
+                                hot: navHit.containsMouse
+                                held: navHit.pressed
+                                tint: clock.settings.popupTextColor
+                            }
+                            Text {
+                                id: arrow
+                                anchors.centerIn: parent
+                                text: navButton.modelData.label
+                                color: clock.settings.popupTextColor
+                                font: clock.settings.arrowFont
+                                scale: navFeedback.zoomFor(contentWidth)
+                            }
+                            MouseArea {
+                                id: navHit
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: calendar.showMonth(navButton.modelData.offset)
                             }
                         }
                     }

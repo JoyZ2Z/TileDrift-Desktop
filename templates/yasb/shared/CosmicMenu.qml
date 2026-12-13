@@ -6,6 +6,9 @@ Menu {
     id: menu
     required property BarBase bar
     popupType: Popup.Window
+    enter: Transition {
+        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: menu.bar.theme.menu.openDuration; easing.type: Easing.OutCubic }
+    }
     padding: 5
     font.family: "Segoe UI Variable"
     font.pixelSize: 14

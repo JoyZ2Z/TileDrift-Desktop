@@ -398,7 +398,6 @@ Window {
         radius: previewWindow.radius
         color: previewWindow.tint
         opacity: previewWindow.reveal
-        scale: 0.85 + previewWindow.reveal * 0.15
         transformOrigin: previewWindow.edge === "bottom" ? Item.Bottom : previewWindow.edge === "left" ? Item.Left
             : previewWindow.edge === "right" ? Item.Right : Item.Top
 

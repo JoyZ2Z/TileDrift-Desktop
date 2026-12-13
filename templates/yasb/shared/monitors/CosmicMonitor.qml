@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Shapes
 import Yasb.Common
+import ".."
 
 // Shared by the three hardware widgets. All live values come from the widget's
 // existing monitor. The plot and its geometry are only built while open.
@@ -18,7 +19,6 @@ BackdropPopup {
     property bool batteryMode: false
     property bool gridVisible: true
     property real reveal: 0
-    readonly property bool motion: Qt.styleHints.accessibility.motionPreference !== Qt.ReducedMotion
     readonly property string family: theme.popup.font.family
     readonly property color ink: "#e2e5f5"
     readonly property color muted: "#a6adc8"
@@ -27,8 +27,8 @@ BackdropPopup {
     height: (batteryMode ? 129 : 201) + 66 * statRows
     font: theme.popup.font
     backdropItem: surface
-    enter: NumberAnimation { target: panel; property: "reveal"; to: 1; duration: panel.motion ? 150 : 0; easing.type: Easing.OutCubic }
-    exit: NumberAnimation { target: panel; property: "reveal"; to: 0; duration: panel.motion ? 90 : 0; easing.type: Easing.InQuad }
+    enter: NumberAnimation { target: panel; property: "reveal"; to: 1; duration: panel.theme.popup.openDuration; easing.type: Easing.OutCubic }
+    exit: NumberAnimation { target: panel; property: "reveal"; to: 0; duration: panel.theme.popup.closeDuration; easing.type: Easing.InCubic }
     onVisibleChanged: if (!visible) { reveal = 0; pinned = false }
 
     function place() {
@@ -62,7 +62,6 @@ BackdropPopup {
         color: "#20202b"
         border.color: "#45475a"
         opacity: panel.reveal
-        scale: panel.motion ? 0.966 + 0.034 * panel.reveal : 1
         transformOrigin: panel.edge === "bottom" ? Item.Bottom : Item.Top
 
         Text {
@@ -81,12 +80,16 @@ BackdropPopup {
             hoverEnabled: true
             Accessible.name: panel.pinned ? "Unpin" : "Pin"
             onClicked: panel.pinned = !panel.pinned
-            background: Rectangle {
+            background: CosmicFeedback {
+                id: pinFeedback
                 radius: 8
-                color: panel.pinned ? Qt.alpha(panel.accent, 0.16)
-                    : pin.hovered || pin.visualFocus ? "#393a4a" : "transparent"
+                resting: panel.pinned ? Qt.alpha(panel.accent, 0.16) : "transparent"
+                tint: panel.ink
+                hot: pin.hovered || pin.visualFocus
+                held: pin.down
             }
             contentItem: Text {
+                scale: pinFeedback.zoomFor(contentWidth)
                 text: panel.pinned ? "\ue77a" : "\ue718"
                 font.family: panel.theme.popup.iconFont.family
                 font.pixelSize: 15

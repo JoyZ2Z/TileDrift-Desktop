@@ -21,6 +21,9 @@ MODULES = {
 # widget methods. Apply after freezing so cx_Freeze still packages every dependency.
 SOURCE_SHA256 = "bc8cdaebfe00c8c8d66593124bf3e3b61bb21b7c6a7d1b78b8e367cd9ca6b8df"
 DEFER = {
+    "volume/output": ("core.services.volume.service", "pycaw.api.audioclient"),
+    "brightness/control": ("core.services.brightness.service",),
+    "network/connections": ("winrt.windows.security.authorization.appcapabilityaccess",),
     "quick_launch/search": ("core.services.quick_launch.service",),
     "launchpad/apps": ("core.services.apps.service",),
     "audio_visualizer/levels": ("core.services.audio_visualizer.loopback",),
@@ -38,20 +41,322 @@ def once(source: str, needle: str, replacement: str) -> str:
     return source.replace(needle, replacement)
 
 
+def startup_window(window: str) -> str:
+    window = window.replace("\r\n", "\n")
+    window = once(window, "class BarContext(QObject):", """class BarContext(QObject):
+    extrasReadyChanged = pyqtSignal()
+""")
+    window = once(window, "        self._window = window", """        self._window = window
+        # Replacements load synchronously so a hot reload never shows empty cells.
+        self._extras_ready = window.item is not None
+        self.pending_widgets = 0""")
+    window = once(window, "    def update_theme(self)", """    @pyqtProperty(bool, notify=extrasReadyChanged)
+    def extrasReady(self):
+        return self._extras_ready
+
+    @pyqtSlot()
+    def reserveWidget(self):
+        self.pending_widgets += 1
+
+    @pyqtSlot()
+    def finishWidget(self):
+        if self.pending_widgets:
+            self.pending_widgets -= 1
+            if not self.pending_widgets and self._window.context is self:
+                self._window.widgetsSettled.emit()
+
+    def update_theme(self)""")
+    window = once(window, "class BarWindow(QQuickWindow):", """class BarWindow(QQuickWindow):
+    widgetsSettled = pyqtSignal()
+
+    @pyqtSlot()
+    def _start_extras(self):
+        context = self.context
+        if not context or context._extras_ready or self.item is None:
+            return
+        fallback = self._startup_deadline
+        fallback.stop()
+        fallback.deleteLater()
+        context._extras_ready = True
+        context.extrasReadyChanged.emit()
+""")
+    window = once(window, "        self._animation.show_bar(initial=True)", """        if self.context and self.context.pending_widgets:
+            # If the bar starts hidden by a fullscreen app, a swap may never arrive.
+            self._startup_deadline = QTimer(self)
+            self._startup_deadline.setSingleShot(True)
+            self._startup_deadline.timeout.connect(self._start_extras)
+            self.frameSwapped.connect(self._start_extras, Qt.ConnectionType.SingleShotConnection)
+            self._startup_deadline.start(750)
+        self._animation.show_bar(initial=True)""")
+    return window
+
+
+def startup_manager(manager: str) -> str:
+    # Take a temporary reference before loading any layout. The QML models
+    # acquire the same feed during construction. No extra thread or subscriber.
+    manager = once(manager, "    def initialize_bars(self) -> None:", """    def initialize_bars(self) -> None:
+        if not any(bar.enabled and any("CosmicWorkspaces" in names for names in bar.widgets.values())
+                   for bar in self.config.bars.values()):
+            return self._build_bars()
+        from core.services.komorebi.workspaces import workspace_feed
+        feed = workspace_feed()
+        feed.acquire()
+        try:
+            self._build_bars()
+        finally:
+            feed.release()
+
+    def _build_bars(self) -> None:""")
+    # Compiling all the widget URLs before showing a frame defeats deferred loading.
+    manager = once(manager, "        self.hotkeys = WidgetHotkeys(self)",
+                   "        self._startup_pending = False\n        self.hotkeys = WidgetHotkeys(self)")
+    manager = once(manager, "        self._report_widget_errors()\n        self.hotkeys.restart(self.bars)", """        self._startup_pending = True
+        for bar in self.bars:
+            if bar.context and bar.context.pending_widgets:
+                bar.widgetsSettled.connect(self._finish_widgets, Qt.ConnectionType.QueuedConnection)
+        self._finish_widgets()
+
+    @pyqtSlot()
+    def _finish_widgets(self):
+        if not self._startup_pending or any(b.context and b.context.pending_widgets for b in self.bars):
+            return
+        self._startup_pending = False
+        self._report_widget_errors()
+        self.hotkeys.restart(self.bars)""")
+    manager = once(manager, "        if rebuilt:\n            self.hotkeys.restart(self.bars)",
+                   "        if rebuilt:\n            if self._startup_pending:\n                self._finish_widgets()\n            else:\n                self.hotkeys.restart(self.bars)")
+    manager = once(manager, "        self.hotkeys.stop()", "        self._startup_pending = False\n        self.hotkeys.stop()")
+    return once(manager, "from PyQt6.QtCore import QCoreApplication,", "from PyQt6.QtCore import Qt, QCoreApplication,")
+
+
+def startup_timers(manager: str) -> str:
+    # Limit pressure on Windows multimedia timers. Background rechecks don't
+    # need sub-frame timing. Keep QML animations and user input untouched.
+    manager = once(manager, "QTimer.singleShot(500, lambda:", "QTimer.singleShot(500, Qt.TimerType.CoarseTimer, lambda:")
+    manager = once(manager, "lambda: self._delayed_uwp_check(hwnd)", "lambda: self._initialized and self._delayed_uwp_check(hwnd)")
+    manager = once(manager, "        def delayed_check():", "        def delayed_check():\n            if not self._initialized:\n                return")
+    manager = once(manager, "QTimer.singleShot(delay, delayed_check)", "QTimer.singleShot(delay, Qt.TimerType.CoarseTimer, delayed_check)")
+    manager = once(manager, """            if existing is not None:
+                try:
+                    existing.stop()
+                    existing.deleteLater()
+                except Exception:
+                    pass
+            timer = QTimer(self)""", """            if existing is not None:
+                existing.start(max(0, int(delay)))
+                return
+            timer = QTimer(self)
+            timer.setTimerType(Qt.TimerType.CoarseTimer)""")
+    return once(manager, """                try:
+                    self._pending_updates.pop(hwnd, None)
+                except Exception:
+                    self._pending_updates.clear()
+                self._update_window(hwnd)""", """                if self._pending_updates.get(hwnd) is timer:
+                    del self._pending_updates[hwnd]
+                    timer.deleteLater()
+                    if self._initialized:
+                        self._update_window(hwnd)""")
+
+
+def startup_windows(manager: str) -> str:
+    # A popup or an empty part of the bar may briefly own foreground. Preserve
+    # the active flag in the existing model, never a second remembered HWND.
+    manager = once(manager, "class TaskbarWindowManager(QObject):", """def bar_has_transient_focus(hwnd: int) -> bool:
+    import os
+    from core.utils.win32.bindings.user32 import get_window_thread_process_id
+    return not hwnd or get_window_thread_process_id(hwnd)[1] == os.getpid()
+
+
+class TaskbarWindowManager(QObject):""")
+    manager = once(manager, """            if not hwnd and foreground_hwnd:
+                hwnd = foreground_hwnd""", """            if bar_has_transient_focus(foreground_hwnd or hwnd):
+                return
+            # A delayed popup notification must not overwrite a real activation.
+            hwnd = foreground_hwnd or hwnd""")
+    # Only prune the initial EnumWindows pass. Hooks already follow subsequent
+    # visibility changes. Minimized and cloaked windows can still be WS_VISIBLE.
+    manager = once(manager, "    GetForegroundWindow,", "    GetForegroundWindow,\n    GetClassName,\n    IsWindowVisible,")
+    return once(manager, """            def enum_proc(hwnd: int, lParam: object) -> bool:
+                try:
+                    self._add_window(hwnd)""", """            def enum_proc(hwnd: int, lParam: object) -> bool:
+                try:
+                    # Retain YASB's delayed recheck for not-yet-ready UWP windows.
+                    if not IsWindowVisible(hwnd) and GetClassName(hwnd) not in (
+                        "ApplicationFrameWindow", "Windows.UI.Core.CoreWindow",
+                    ):
+                        return True
+                except Exception:
+                    pass  # Uncertain: run the original policy.
+                try:
+                    self._add_window(hwnd)""")
+
+
+def startup_taskbar(apps: str) -> str:
+    apps = once(apps, "class TaskbarApps(QObject):", """def _active_before_bar_click(base: int, window) -> bool:
+    from core.services.taskbar.window_manager import bar_has_transient_focus
+    from core.utils.win32.bindings.user32 import GetForegroundWindow, IsWindowVisible
+    from core.utils.win32.utils import is_window_cloaked
+
+    if is_owner_root_active(base):
+        return True
+    # Only rely on cached activation while the bar owns focus or Windows is
+    # handing it off. Never minimize a parked window or a stale active entry.
+    return (window is not None and window["active"] and bar_has_transient_focus(GetForegroundWindow())
+            and IsWindowVisible(base) and not is_window_cloaked(base))
+
+
+class TaskbarApps(QObject):""")
+    apps = once(apps, 'elif (window is not None and window["active"]) or is_owner_root_active(base):',
+                'elif _active_before_bar_click(base, window):')
+    return apps
+
+
+def instrument_slot(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    if "finishWidget()" in text:
+        return
+    start = text.index("            Component.onCompleted:", text.index("        Loader {"))
+    end = text.index("            onStatusChanged:", start)
+    text = text[:start] + """            property bool delayed: false
+            property int placeholder: 0
+            property bool pending: false
+            asynchronous: delayed
+            active: !delayed || slot.bar.context.extrasReady
+
+            function report() {
+                if (!pending || !slot.bar?.context) return
+                pending = false
+                slot.bar.context.finishWidget()
+            }
+            Component.onCompleted: {
+                const widths = slot.bar["startupWidths"]
+                if (!slot.vertical && widths && widths[modelData.name] !== undefined && !slot.bar.context.extrasReady) {
+                    placeholder = widths[modelData.name]
+                    pending = true
+                    slot.bar.context.reserveWidget()
+                    delayed = true
+                }
+                setSource(modelData.url, { bar: slot.bar })
+            }
+            onLoaded: report()
+
+""" + text[end:]
+    text = once(text, "            width: slot.vertical ? slot.width : Math.ceil(implicitWidth)",
+                "            width: slot.vertical ? slot.width : delayed && status !== Loader.Ready ? placeholder : Math.ceil(implicitWidth)")
+    text = once(text, "            visible: status === Loader.Ready",
+                "            visible: status === Loader.Ready || (delayed && placeholder > 0 && status !== Loader.Error)")
+    text = once(text, "            onStatusChanged: {", "            onStatusChanged: {\n                if (status === Loader.Error) report()")
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def stable_weixin_tray(source: str) -> str:
+    """Keep Weixin's valid notification icon during its short off phase."""
+    source = source.replace("\r\n", "\n")
+    source = once(source, "from dataclasses import dataclass", "from dataclasses import dataclass, replace")
+    source = once(source, "    NIS_HIDDEN,", "    NIS_HIDDEN,\n    NIM_ADD,")
+    source = once(source, "@dataclass\nclass TrayIcon:", """def _weixin_frame(image: QImage | None) -> bool:
+    if image is None or image.isNull():
+        return False
+    if not image.hasAlphaChannel():
+        return True
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    return any(rgba.constBits().asstring(rgba.sizeInBytes())[3::4])
+
+
+@dataclass
+class TrayIcon:""")
+    source = once(source, "    revision: int = 0", """    revision: int = 0
+    pending: QTimer | None = None
+    withdrawing: bool = False
+
+    @property
+    def weixin(self) -> bool:
+        return self.data.exe.casefold() in {"weixin", "wechat"}""")
+    source = once(source, "return bool(self.data.dwState & NIS_HIDDEN) or self.data.icon_image is None",
+                  "return self.data.icon_image is None or (self.pending is None and bool(self.data.dwState & NIS_HIDDEN))")
+    source = once(source, "        merge_icon_data(icon.data, data)", """        # NIF_ICON can carry a null handle or an entirely transparent bitmap.
+        # Drop just that field, never the callback, tooltip, version or state.
+        weixin = (data.exe or icon.data.exe).casefold() in {"weixin", "wechat"}
+        if weixin and data.uFlags & NIF_ICON:
+            if not _weixin_frame(data.icon_image):
+                data = replace(data, uFlags=data.uFlags & ~NIF_ICON)
+        visible = not icon.hidden
+        if icon.pending is not None and (not weixin or data.message_type == NIM_ADD or (icon.withdrawing and data.uFlags & NIF_ICON)):
+            self._cancel_pending(icon)
+        merge_icon_data(icon.data, data)
+        if weixin and not icon.withdrawing:
+            if not icon.data.dwState & NIS_HIDDEN:
+                self._cancel_pending(icon)
+            elif visible and icon.pending is None:
+                self._defer(icon, False)""")
+    source = once(source, """        if icon is not None:
+            self._remove(icon)
+
+    def _check_icons""", """        if icon is not None:
+            if icon.weixin and not icon.hidden and IsWindow(icon.data.hWnd):
+                self._defer(icon, True)
+            else:
+                self._remove(icon)
+
+    @staticmethod
+    def _cancel_pending(icon: TrayIcon) -> None:
+        if icon.pending is not None:
+            icon.pending.stop()
+            icon.pending.deleteLater()
+            icon.pending = None
+            icon.withdrawing = False
+
+    def _defer(self, icon: TrayIcon, withdraw: bool) -> None:
+        # Coalesce a matching re-add by GUID or (hWnd, uID), never by process.
+        if icon.pending is not None:
+            icon.withdrawing |= withdraw
+            return
+        timer = QTimer(self)
+        icon.pending = timer
+        icon.withdrawing = withdraw
+        timer.setSingleShot(True)
+
+        def expire():
+            if icon.pending is not timer:
+                return
+            remove = icon.withdrawing or not IsWindow(icon.data.hWnd)
+            self._cancel_pending(icon)
+            if remove:
+                self._remove(icon)
+            else:
+                self.iconChanged.emit(icon)
+
+        timer.timeout.connect(expire)
+        timer.start(850)
+
+    def _check_icons""")
+    source = once(source, "        self._icons.remove(icon)", """        self._cancel_pending(icon)
+        self._icons.remove(icon)""")
+    return once(source, "            self._client.destroy()", """            for icon in self._icons:
+                self._cancel_pending(icon)
+            self._client.destroy()""")
+
+
+
 def deferred_sources(source_zip: Path):
     with source_zip.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != SOURCE_SHA256:
             raise ValueError("Unrecognized YASB source archive")
     with ZipFile(source_zip) as source:
         prefix = "yasb-6c57d5f04035bdf2ca7da714ce5ff43fac276882/src/core/services/"
-        for target, modules in DEFER.items():
-            text = source.read(prefix + target + ".py").decode("utf-8")
+        root = prefix.removesuffix("services/")
+        yield "services/systray/systray", stable_weixin_tray(source.read(prefix + "systray/systray.py").decode("utf-8"))
+        optional = {"services/" + k: v for k, v in DEFER.items()}
+        optional["app/windows/toast"] = ("winrt.windows.data.xml.dom", "winrt.windows.ui.notifications", "xml.sax.saxutils")
+        optional["app/tray"] = ("core.app.update.installer", "core.app.windows.about")
+        for target, modules in optional.items():
+            text = source.read(root + target + ".py").decode("utf-8")
             for module in modules:
                 line = f"\nfrom {module} import "
                 if text.count(line) != 1:
                     raise ValueError(f"Import changed in {target}: {module}")
                 text = text.replace(line, f"\nlazy from {module} import ")
-            yield "services/" + target, text
+            yield target, text
 
         # Windows reports package power in mW. Share the CPU worker, query
         # and cleanup path. Missing RAPL support must not disable CPU usage.
@@ -266,8 +571,48 @@ class _FullscreenFade:
 '''
         # The shell URI opens only. Send the native toggle once, in the GUI
         # process, without invoking PowerShell or keeping a second state flag.
-        yield "bar/window", window.replace(signal, signal + """
+        manager = source.read(prefix + "taskbar/window_manager.py").decode("utf-8").replace("\r\n", "\n")
+        yield "services/taskbar/window_manager", startup_timers(startup_windows(manager))
+        # This is the only watchdog observer in the frozen YASB process.
+        # Do not reload the bar just because a delayed Loader read a .qml file.
+        watcher = source.read(root + "app/watcher.py").decode("utf-8").replace("\r\n", "\n")
+        yield "app/watcher", once(watcher, "    observer = Observer()", """    from watchdog.observers import winapi
+    winapi.WATCHDOG_FILE_NOTIFY_FLAGS &= ~winapi.FILE_NOTIFY_CHANGE_LAST_ACCESS
+    observer = Observer()""")
+        # The ordinary 500ms client deadline can kill a cold subscribe before it
+        # submits the request. Keep it bounded below the 2s feed shutdown wait.
+        client = source.read(prefix + "komorebi/client.py").decode("utf-8").replace("\r\n", "\n")
+        yield "services/komorebi/client", once(client,
+            "args, capture_output=True, timeout=self._timeout_secs, creationflags=subprocess.CREATE_NO_WINDOW",
+            "args, capture_output=True, timeout=1.25, creationflags=subprocess.CREATE_NO_WINDOW")
+        yield "bar/manager", startup_manager(source.read(bar + "manager.py").decode("utf-8").replace("\r\n", "\n"))
+        yield "services/taskbar/apps", startup_taskbar(source.read(prefix + "taskbar/apps.py").decode("utf-8"))
+        yield "bar/window", startup_window(window).replace(signal, signal + """
     workspacePan = pyqtSignal(int, int)
+
+    @pyqtSlot()
+    def dismissQuickSettings(self):
+        # The shell owns this flyout. A cached open flag goes stale on Escape,
+        # keyboard toggles or clicks off the bar. Inspect only on bar press.
+        from core.utils.win32.bindings.user32 import (
+            GetClassName, GetForegroundWindow, InternalGetWindowText, IsWindowVisible,
+        )
+        from core.utils.win32.utils import get_process_info, is_window_cloaked
+
+        hwnd = GetForegroundWindow()
+        if not hwnd or GetClassName(hwnd) != "ControlCenterWindow":
+            return
+        if not IsWindowVisible(hwnd) or is_window_cloaked(hwnd):
+            return
+        # Do not toggle a notification panel or another ShellHost surface.
+        if InternalGetWindowText(hwnd).strip().casefold() not in (
+            "quick settings", "快速设置", "快速設定",
+        ):
+            return
+        if (get_process_info(hwnd)["name"] or "").casefold() != "shellhost.exe":
+            return
+        if GetForegroundWindow() == hwnd:
+            self.toggleQuickSettings()
 
     @pyqtSlot()
     def toggleQuickSettings(self):
@@ -339,6 +684,9 @@ def patch_library(library: Path, patch_source: Path, source_zip: Path | None = N
             ):
                 raise RuntimeError("Unexpected files changed in the YASB archive.")
 
+        if source_zip is not None:
+            slot = library.parent.parent / "core/qml/Yasb/Bar/WidgetSlot.qml"
+            instrument_slot(slot)
         os.replace(updated, library)
 
 

@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const widget = name => fs.readFileSync(require("node:path").join(__dirname,
     "../templates/yasb/widgets", name, name + ".qml"), "utf8");
 const stack = widget("KomoStack"), task = widget("Taskbar");
-assert.ok(task.includes("visible: button.floating && !button.inPad"), "Scratchpad uses its own frame, not the float badge");
+assert.doesNotMatch(task, /visible:\s*button\.floating\b/, "Workspace floats use a separate section without corner badges");
 assert.ok(task.includes("button.padFocused ? 0.26 * button.padLevel : 0"));
 const padLight=method(task,"padHighlight");
 for (const focus of [9,5,0,8,9]) {
@@ -93,7 +93,11 @@ console.log("Scratchpad focus, hotkeys, stable geometry and tile order passed");
 assert.ok(task.includes('property int sectionSpacing: 5'));
 assert.deepEqual(layout([4,8,9],{},new Set([9]),new Set([8]),4,5,26).rules,[30.5,65.5]);
 assert.ok(task.includes("iconMotion.confirm(collapsed)") && !task.includes("button.dip"));
-for (const name of ["PowerMenu","Taskbar","Systray","PinnedApps"])
+for (const name of ["PowerMenu", "Systray"]) {
+    assert.ok(widget(name).includes("CosmicFeedback"), name);
+    assert.ok(!widget(name).includes("CosmicIconMotion"), name);
+}
+for (const name of ["Taskbar","PinnedApps"])
     assert.ok(widget(name).includes("CosmicIconMotion"), name);
 
 // Layer and order must come from a single feed. Unclassified native rows

@@ -6,6 +6,9 @@ BarBase {
     padding: 12
     spacing: 5
     readonly property int sideWidth: 640
+    // Keep fixed-width cells stable while secondary widgets load. Battery is
+    // first on the right-aligned row; Stack normally occupies no space.
+    readonly property var startupWidths: ({PowerMenu: 26, PinnedApps: 162, Media: 180, Taskbar: 0, KomoStack: 0, Battery: 0})
 
     WidgetSlot {
         id: leftSlot

@@ -116,6 +116,7 @@ class KomorebiEventListener(QThread):
 
     def _listen(self) -> None:
         buffer = create_string_buffer(self.buffer_size)
+        retry_delay = 0.25
         while self._app_running:
             pan_in_progress = False
             self._first_snapshot = True
@@ -165,6 +166,8 @@ class KomorebiEventListener(QThread):
                     except (KeyError, ValueError, TypeError):
                         # A snapshot may contain private window names and be several MB.
                         logging.warning("Ignoring invalid Komorebi snapshot (%d bytes)", len(data))
+            except TimeoutError as error:
+                logging.warning("Workspace subscription timeout: %s", error)
             except Exception:
                 logging.exception("Komorebi has disconnected from the named pipe %s", self.pipe_name)
             finally:
@@ -172,8 +175,15 @@ class KomorebiEventListener(QThread):
                 self.state_changed.emit(None)
             if not self._app_running:
                 break
-            logging.info("Attempting to reconnect to Komorebi...")
-            if self._stop_event.wait(3 if self._first_snapshot else 0.5):
+            # Retry a cold-start race quickly once. Back off on repeated failures;
+            # established sessions keep the existing disconnect behavior.
+            if self._first_snapshot:
+                delay = retry_delay
+                retry_delay = min(3.0, retry_delay * 2)
+            else:
+                delay, retry_delay = 0.5, 0.25
+            logging.info("Reconnecting to Komorebi in %.2fs", delay)
+            if self._stop_event.wait(delay):
                 break
 
     def stop(self):
@@ -186,7 +196,11 @@ class KomorebiEventListener(QThread):
         """Sleeps until the pipe operation completes, True, or stop() is called, False. A stopped operation is
         cancelled and has finished before this returns, as its OVERLAPPED and buffer must outlive it."""
         handles = (HANDLE * 2)(self._io_event, self._wake)
-        timeout = 2500 if connecting else (800 if first else INFINITE)
+        timeout = 800 if first else INFINITE
+        if connecting:
+            # If the CLI timed out it may still have sent the command.
+            # Allow a short handoff on this pipe before allocating a new one.
+            timeout = 800 if getattr(self, "_cli_timed_out", False) else 2500
         result = WaitForMultipleObjects(2, handles, False, timeout)
         if first and result == 258:  # WAIT_TIMEOUT, older daemons without a subscription snapshot
             self._first_snapshot = False
@@ -254,17 +268,22 @@ class KomorebiEventListener(QThread):
                 return b"".join(chunks)
 
     def _wait_until_komorebi_online(self):
+        from time import perf_counter
         warned = False
+        self._cli_timed_out = False
         retry = 0.25
         while self._app_running:
             # Stays empty while komorebi isn't running, which is no fault, such as after quitting it
             error_message = ""
             if is_process_running("komorebi.exe"):
+                started = perf_counter()
                 stderr, proc = self._komorebic.wait_until_subscribed_to_pipe(self.pipe_name)
+                cli_end = perf_counter()
+                self._cli_timed_out = stderr == b"Komorebi subscription timed out."
                 # The CLI can time out on exit *after* the daemon accepted the
                 # request. Give that pipe one bounded, cancellable wait instead
                 # of resubscribing to the same endpoint and dropping its owner.
-                if proc.returncode == 0 or stderr == b"Komorebi subscription timed out.":
+                if proc.returncode == 0 or self._cli_timed_out:
                     break
                 stderr_str = " ".join(stderr.decode("utf-8").replace("\n", " ").replace("\r", " ").split())
                 if "(os error 10061)" not in stderr_str:
@@ -282,7 +301,9 @@ class KomorebiEventListener(QThread):
         if not self._app_running or self.pipe is None:
             return
 
+        logging.info("Workspace subscribe CLI ms=%.0f timed_out=%s", (cli_end - started) * 1000, self._cli_timed_out)
         if not self._connect_pipe(self.pipe) or not self._app_running:
             return
 
-        logging.info("Komorebi connected to named pipe: %s", self.pipe_name)
+        logging.info("Komorebi connected to named pipe: %s handoff_ms=%.0f", self.pipe_name,
+                     (perf_counter() - cli_end) * 1000)

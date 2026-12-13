@@ -20,6 +20,11 @@ def check(archive: Path, baseline: bool) -> None:
     assert (len(q.QML_TYPES), len(q.QML_SINGLETONS), len(q.QML_UNCREATABLE_TYPES)) == (43, 5, 9)
     count = len(sys.modules)
     imports = [
+        ("volume.output", "core.services.volume.service", "AudioOutputService AudioSessionInfo"),
+        ("volume.output", "pycaw.api.audioclient", "ISimpleAudioVolume"),
+        ("brightness.control", "core.services.brightness.service", "BrightnessService"),
+
+        ("network.connections", "winrt.windows.security.authorization.appcapabilityaccess", "AppCapability"),
         ("quick_launch.search", "core.services.quick_launch.service", "QuickLaunchService"),
         ("launchpad.apps", "core.services.apps.service", "StartApps"),
         ("audio_visualizer.levels", "core.services.audio_visualizer.loopback", "AudioVisualizerCaptureService"),
@@ -39,6 +44,14 @@ def check(archive: Path, baseline: bool) -> None:
         for symbol in symbols.split():
             value = getattr(widget, symbol)
             assert value is getattr(importlib.import_module(dependency), symbol), symbol
+    for mod, dependency, symbol in (
+        ("windows.toast", "winrt.windows.data.xml.dom", "XmlDocument"),
+        ("windows.toast", "winrt.windows.ui.notifications", "ToastNotification"),
+        ("tray", "core.app.update.installer", "show_update"),
+        ("tray", "core.app.windows.about", "About"),
+    ):
+        obj = getattr(importlib.import_module("core.app." + mod), symbol)
+        assert obj is getattr(importlib.import_module(dependency), symbol)
     print(count, round(wall_ms, 2), round(cpu_ms, 2))
 
 

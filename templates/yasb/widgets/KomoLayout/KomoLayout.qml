@@ -52,7 +52,9 @@ CosmicButton {
         else
             menu.popup(0, height + 5)
     }
+    secondaryDown: alternateTap.pressed
     TapHandler {
+        id: alternateTap
         acceptedButtons: Qt.MiddleButton | Qt.RightButton
         onTapped: button.clicked()
     }

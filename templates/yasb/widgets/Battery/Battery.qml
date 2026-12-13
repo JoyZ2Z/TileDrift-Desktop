@@ -157,8 +157,8 @@ Item {
         // the actual right-aligned text, with equal padding on both sides.
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        x: row.x + barLabel.x + barLabel.width - barLabel.contentWidth - 3
-        width: barLabel.contentWidth + 6
+        x: row.x + barLabel.x + barLabel.width - barLabel.contentWidth - 5
+        width: barLabel.contentWidth + 10
         anchors.topMargin: 3
         anchors.bottomMargin: 3
         hot: monitorHit.containsMouse && monitorHit.enabled
@@ -172,8 +172,8 @@ Item {
         transform: Scale {
             origin.x: feedback.x + feedback.width / 2
             origin.y: row.height / 2
-            xScale: feedback.motion ? 1 + 0.35 * (feedback.zoom - 1) : 1
-            yScale: xScale
+            xScale: feedback.zoomFor(barLabel.contentWidth)
+            yScale: feedback.zoomY
         }
 
         height: parent.height
@@ -203,6 +203,7 @@ Item {
             color: blinkOn ? battery.statusColor : battery.settings.blinkingColor
 
             Behavior on color {
+                enabled: feedback.motion
                 ColorAnimation { duration: Math.min(150, battery.settings.blinkInterval / 2) }
             }
 
@@ -210,7 +211,7 @@ Item {
             Timer {
                 interval: battery.settings.blinkInterval
                 repeat: true
-                running: icon.visible && battery.settings.blinkCharging && battery.info.charging
+                running: feedback.motion && icon.visible && battery.settings.blinkCharging && battery.info.charging
                 onRunningChanged: {
                     if (!running)
                         icon.blinkOn = true
