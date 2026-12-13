@@ -34,9 +34,9 @@ cd komorebi-yasb-desktop
 
 | 想做什么 | 手势或按键 |
 | --- | --- |
-| 左右查看 Scrolling 列 | 三指横滑或 Alt+Ctrl+←/→ |
-| 上下切换工作区 | 三指纵滑、Alt+Ctrl+W/S，或 Alt+数字键直达 |
-| 聚焦相邻窗口 | Alt+W/A/S/D |
+| 左右查看 Scrolling 列 | 三指横滑、Alt+A/D 或 Alt+Ctrl+←/→ |
+| 上下切换工作区 | 三指纵滑、Alt+W/S，或 Alt+数字键直达 |
+| 聚焦相邻窗口 | Alt+Ctrl+W/A/S/D |
 | 移动窗口或 Scrolling 列 | Alt+Shift+W/A/S/D。四指横滑交换左右列 |
 | 与左邻窗合为一列 / 拆回独立列 | Alt+Shift+← / Alt+Shift+G |
 | 调整列宽 / 切换整列满宽 | 左 Alt + 鼠标左键横拖 / Alt+F |
@@ -48,11 +48,13 @@ cd komorebi-yasb-desktop
 | 切换单窗放大（Monocle） | Alt+Shift+F |
 | 最近空工作区 | Alt+N |
 | 移动窗口到最近的空工作区 | Alt+Shift+N |
-| 查看 whkd 快捷键 | Alt+I 或 [whkdrc](templates/komorebi/whkdrc) |
+| 打开或收起大字版 whkd 快捷键指南 | Alt+I 或 [whkdrc](templates/komorebi/whkdrc) |
 
 **顶栏从左到右**依次显示平铺窗口、普通浮窗和 Scratchpad。最小化的图标会变暗，点击即可恢复。Alt+Tab 选中屏外窗口时，视口会滑到对应位置。选中其他工作区的窗口时，会切到它所在的工作区。
 
-**普通浮窗**留在原工作区。**Scratchpad** 可以跨工作区召回。按 Win+1 加入，按 Win+2 移出。短按左 Win 收起或召回，按 Win+· 轮换。微信和 LX Music 默认在启动时自动加入。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
+**普通浮窗**留在原工作区。**Scratchpad** 可以跨工作区召回。按 **Win+1** 加入当前窗口，按 **Win+2** 移出。窗口保持可见并保留焦点。普通浮窗保留位置和大小，平铺窗口加入时转为浮窗，移出时尽量回到原来的排列位置。
+
+短按**左 Win** 收起或召回，按 **Win+·**（Esc 下方的键）轮换。微信和 LX Music 默认在启动时自动加入。从浮窗用 Alt+Tab 切回平铺窗口时，默认收起 Scratchpad 并最小化原工作区的普通浮窗。鼠标点回平铺窗口时，浮窗保持置顶。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
 
 ## 自定义设置
 
@@ -70,7 +72,9 @@ Set-Location "$env:LOCALAPPDATA\KomoDesk"
 
 ## 检查与恢复
 
-从仓库根目录用 PowerShell 7 运行下列脚本。自定义安装目录时加 `-Root <安装目录>`。
+在**安装目录**打开 PowerShell 7，运行随该版本附带的脚本。自定义路径也会自动识别。从同版本仓库运行时，可用 `-Root <安装目录>` 指定目标。
+
+恢复前会核对 Komorebi、启动器、快捷键指南、窗口操作工具、触控板桥和 YASB 组件。个人配置可以修改，校验不会覆盖它们。
 
 | 目的 | 命令 |
 | --- | --- |

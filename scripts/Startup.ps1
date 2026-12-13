@@ -37,7 +37,12 @@ function Register-PortableStartupTask([string] $Name, $Action) {
 
 function Get-DesktopCoreIdentity([string] $Root) {
     [ordered]@{
-        Contract = 'scratchpad-fullscreen-v1'
+        Contract = 'scratchpad-visible-v2'
+        Launcher = (Get-FileHash -LiteralPath "$Root/runtime/bin/KomorebiStartup.exe" -Algorithm SHA256).Hash
+        Shortcuts = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebi-shortcuts.exe" -Algorithm SHA256).Hash
+        WindowAction = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebi-window-action.exe" -Algorithm SHA256).Hash
+        Touchpad = (Get-FileHash -LiteralPath "$Root/runtime/bin/KomorebiTouchpadPan.exe" -Algorithm SHA256).Hash
+        WidgetSlot = (Get-FileHash -LiteralPath "$Root/yasb/app/core/qml/Yasb/Bar/WidgetSlot.qml" -Algorithm SHA256).Hash
         Komorebi = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebi.exe" -Algorithm SHA256).Hash
         Yasb = (Get-FileHash -LiteralPath "$Root/yasb/app/lib/library.zip" -Algorithm SHA256).Hash
     }
@@ -46,6 +51,7 @@ function Get-DesktopCoreIdentity([string] $Root) {
 function Assert-DesktopPayload {
     param([string] $Root, [switch] $ProfilesOnly, [switch] $Restoring)
     $required = @(
+        'Restore-Startup.ps1','Remove-Startup.ps1','scripts/Startup.ps1','scripts/Touchpad.ps1',
         'komodesk.ps1','runtime/AltResize.ahk','runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1','runtime/FocusScrollingColumn.ps1',
         'scripts/Native.ps1','profiles/komorebi/komorebi.json','profiles/komorebi/whkdrc','profiles/komorebi/schema.json',
         'profiles/komorebi/save-komorebi-window-modes.ps1','profiles/komorebi/applications.json',
@@ -56,9 +62,10 @@ function Assert-DesktopPayload {
         'profiles/yasb/widgets/Taskbar/TaskbarPreview.qml'
     )
     if (!$ProfilesOnly) {
-        $required += @('yasb/app/yasb.exe','yasb/app/lib/library.zip','runtime/desktop-core.json')
+        $required += @('yasb/app/yasb.exe','yasb/app/lib/library.zip','runtime/desktop-core.json',
+            'yasb/app/core/qml/Yasb/Bar/WidgetSlot.qml')
         foreach ($name in 'KomorebiStartup','komorebi','komorebic','komorebic-no-console','whkd','KomorebiTouchpadPan',
-            'komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action') {
+            'komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action','komorebi-shortcuts') {
             $required += "runtime/bin/$name.exe"
         }
     }
@@ -98,11 +105,10 @@ function Assert-DesktopPayload {
         }
         $zip = [IO.Compression.ZipFile]::OpenRead("$Root/yasb/app/lib/library.zip")
         try {
-            foreach ($module in 'appbar','window') {
-                if (!$zip.GetEntry("core/bar/$module.pyc")) { throw "Missing YASB bar module $module" }
-            }
-            foreach ($module in 'komorebi/event_listener','komorebi/workspaces','systray/model') {
-                if (!$zip.GetEntry("core/services/$module.pyc")) { throw "Missing YASB module $module" }
+            foreach ($module in 'app/application','app/watcher','bar/appbar','bar/window','bar/manager',
+                'services/komorebi/client','services/komorebi/event_listener','services/komorebi/workspaces',
+                'services/systray/model','services/systray/systray','services/taskbar/window_manager') {
+                if (!$zip.GetEntry("core/$module.pyc")) { throw "Missing YASB module $module" }
             }
         } finally { $zip.Dispose() }
     }

@@ -3,6 +3,15 @@ param([Parameter(Mandatory)][string] $Root, [switch] $Built)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../scripts/Startup.ps1"
 Assert-DesktopPayload -Root $Root -ProfilesOnly:(!$Built)
+if ($Built) {
+    foreach ($file in 'Restore-Startup.ps1','Remove-Startup.ps1','scripts/Startup.ps1','scripts/Touchpad.ps1') {
+        if ((Get-FileHash -LiteralPath "$Root/$file").Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot/../$file").Hash) {
+            throw "Unexpected bundled recovery script: $file"
+        }
+    }
+    $result = & "$Root/Restore-Startup.ps1" -VerifyOnly 6>&1 | Out-String
+    if (!$result.Contains([IO.Path]::GetFullPath($Root))) { throw 'Bundled recovery verified the wrong installation' }
+}
 $check = Join-Path ([IO.Path]::GetTempPath()) ('desktop-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $check | Out-Null
 try {

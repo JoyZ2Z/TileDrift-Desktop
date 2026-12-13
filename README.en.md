@@ -32,9 +32,9 @@ Workspace I uses Scrolling. A single column fills the available width. With two 
 
 | Action | Gesture or shortcut |
 | --- | --- |
-| Pan across columns | Three-finger horizontal swipe or Alt+Ctrl+←/→ |
-| Switch workspaces | Three-finger vertical swipe, Alt+Ctrl+W/S or Alt+number |
-| Focus a neighbor | Alt+W/A/S/D |
+| Pan across columns | Three-finger horizontal swipe, Alt+A/D or Alt+Ctrl+←/→ |
+| Switch workspaces | Three-finger vertical swipe, Alt+W/S or Alt+number |
+| Focus a neighbor | Alt+Ctrl+W/A/S/D |
 | Move a window or column | Alt+Shift+W/A/S/D or four-finger horizontal swipe to swap columns |
 | Join the column on the left / split out | Alt+Shift+← / Alt+Shift+G |
 | Resize a column / toggle full width | Left Alt + left-button drag / Alt+F |
@@ -46,11 +46,13 @@ Workspace I uses Scrolling. A single column fills the available width. With two 
 | Toggle Monocle | Alt+Shift+F |
 | Focus the nearest empty workspace | Alt+N |
 | Send a window to the nearest empty workspace | Alt+Shift+N |
-| Show whkd bindings | Alt+I or [whkdrc](templates/komorebi/whkdrc) |
+| Toggle the large-print whkd shortcut guide | Alt+I or [whkdrc](templates/komorebi/whkdrc) |
 
 **The top bar** groups tiles, workspace floats and Scratchpad windows from left to right. Click a dimmed icon to restore a minimized window. Alt+Tab brings an offscreen column into view or switches to the selected window's workspace.
 
-**Workspace floats** stay on their own workspace. **Scratchpad** windows can travel with you. Win+1 adds the focused window. Tap Left Win to hide or recall it. Hold Win and press the key below Esc to cycle through members. Win+2 returns the focused member to the current workspace. WeChat and LX Music join automatically when launched.
+**Workspace floats** stay on their own workspace. **Scratchpad** windows can travel with you. Press **Win+1** to add the focused window or **Win+2** to remove it. Both actions keep the window visible and focused. A float keeps its size and position. A tile becomes a float and returns to its previous layout slot when possible.
+
+Tap **Left Win** to hide or recall a window. Hold **Win** and press the key below Esc to cycle through members. WeChat and LX Music join automatically when launched. By default, using Alt+Tab to switch from a float to a tile hides Scratchpad windows and minimizes ordinary floats on the workspace you left. Clicking a tile leaves floats on top.
 
 ## Customize
 
@@ -68,7 +70,9 @@ The key change above is a preview. Add `-Apply` to write it, then use Alt+O to r
 
 ## Verify and restore
 
-Run these scripts from the repository root in PowerShell 7. Add `-Root <install-directory>` for a custom installation.
+Open PowerShell 7 in the **installation directory**. The bundled scripts use that directory automatically. From a matching repository checkout, pass `-Root <install-directory>` for a custom location.
+
+Before changing startup settings, the restore script checks Komorebi, the launcher, shortcut guide, window helper, touchpad bridge and YASB components against the installation record. Your profiles remain editable.
 
 | Task | Command |
 | --- | --- |

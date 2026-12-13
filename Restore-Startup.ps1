@@ -3,6 +3,10 @@
 param([string] $Root = (Join-Path $env:LOCALAPPDATA KomoDesk), [switch] $NoStart, [switch] $VerifyOnly)
 
 $ErrorActionPreference = 'Stop'
+# The copy shipped with a desktop belongs to that installation, including custom roots.
+if (!$PSBoundParameters.ContainsKey('Root') -and (Test-Path -LiteralPath "$PSScriptRoot/profiles" -PathType Container)) {
+    $Root = $PSScriptRoot
+}
 $Root = [IO.Path]::GetFullPath($Root)
 . "$PSScriptRoot/scripts/Startup.ps1"
 . "$PSScriptRoot/scripts/Touchpad.ps1"

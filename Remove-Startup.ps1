@@ -2,6 +2,10 @@
 [CmdletBinding(SupportsShouldProcess)]
 param([string] $Root = (Join-Path $env:LOCALAPPDATA KomoDesk))
 $ErrorActionPreference = 'Stop'
+# The copy shipped with a desktop belongs to that installation, including custom roots.
+if (!$PSBoundParameters.ContainsKey('Root') -and (Test-Path -LiteralPath "$PSScriptRoot/profiles" -PathType Container)) {
+    $Root = $PSScriptRoot
+}
 $rootPath = [IO.Path]::GetFullPath($Root)
 $runtime = Join-Path $rootPath runtime
 $log = Join-Path $rootPath 'previous-touchpad.json'

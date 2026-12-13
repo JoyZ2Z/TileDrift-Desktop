@@ -2,52 +2,29 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 internal static class KomorebiStartup
 {
-#if LEGACY_LAYOUT
-    private const string StartCommand = "Start -AtLogon -ManagedStartup";
-    private const string Lifecycle = @"Local\KomorebiInteractiveWorkspacePanTrial";
-    private const string EventPrefix = @"Local\KomorebiInteractiveWorkspacePan";
-#else
     private const string StartCommand = "Start -ManagedStartup";
     private const string Lifecycle = @"Local\PortableKomorebiDesktopLifecycle";
     private const string EventPrefix = @"Local\PortableKomorebiDesktop";
-#endif
     private static readonly string Runtime = Path.GetDirectoryName(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'));
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetShellWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr FindWindow(string className, string title);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr hwnd);
 
     [DllImport("kernel32.dll")]
     private static extern ulong GetTickCount64();
 
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private static readonly string Bin = Path.Combine(Runtime, "bin");
-#if LEGACY_LAYOUT
-    private static readonly string Keys = Path.Combine(Runtime, "whkdrc");
-    private static readonly string Profile = Path.Combine(Home, @".config\komorebi-nightly\72aa4c97");
-    private static readonly string Tools = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\komorebi-nightly\72aa4c97");
-    private static readonly string Whkd = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"whkd\bin\whkd.exe");
-#else
     private static readonly string Profile = Path.GetFullPath(Path.Combine(Runtime, "..", "profiles", "komorebi"));
     private static readonly string Tools = Bin;
     private static readonly string Whkd = Path.Combine(Bin, "whkd.exe");
     private static readonly string Keys = Path.Combine(Profile, "whkdrc");
-#endif
     private static readonly int Session = Process.GetCurrentProcess().SessionId;
 
     private static bool Running(string name)
@@ -56,85 +33,6 @@ internal static class KomorebiStartup
         foreach (var p in Process.GetProcessesByName(name))
             using (p) { if (p.SessionId == Session) found = true; }
         return found;
-    }
-
-    private static void Shortcut(string name, bool delayed)
-    {
-        try
-        {
-            string path = Path.Combine(Runtime, delayed ? "delayed" : "", name + ".lnk");
-            if (!File.Exists(path) || Running(name)) return;
-            // Respect the original Run entry if the user or the app re-enables it.
-            if (delayed && Microsoft.Win32.Registry.GetValue(
-                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run", name, null) != null) return;
-            using (Process.Start(new ProcessStartInfo(path) {
-                UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, ErrorDialog = false
-            })) { }
-            Log("Launch requested: " + name);
-        }
-        catch (Exception error) { Log("Optional " + name + ": " + error.Message); }
-    }
-
-    // Share the supervisor wait. Only the first few seconds of a new launch
-    // may retry thide; a later manual tray exit must stay effective.
-    private sealed class StartupChecks
-    {
-        private readonly Stopwatch clock = Stopwatch.StartNew();
-        private long displayAt;
-        private long trayAt = -1;
-        private int attempts;
-
-        internal StartupChecks()
-        {
-            try
-            {
-                int pid;
-                GetWindowThreadProcessId(GetShellWindow(), out pid);
-                using (var shell = Process.GetProcessById(pid))
-                    displayAt = 75000 - Math.Max(0L, (long)(DateTime.UtcNow - shell.StartTime.ToUniversalTime()).TotalMilliseconds);
-            }
-            catch (Exception e) { Log("Shell clock: " + e.Message); displayAt = 75000; }
-            if (displayAt <= 0 || !File.Exists(Path.Combine(Runtime, "delayed", "DisplayMagician.lnk")))
-                displayAt = -1;
-            if (File.Exists(Path.Combine(Runtime, "thide.lnk")) && !Running("thide"))
-                CheckTray();
-        }
-
-        private void CheckTray()
-        {
-            IntPtr tray = FindWindow("Shell_TrayWnd", null);
-            bool running = Running("thide");
-            trayAt = -1;
-            if (running && tray != IntPtr.Zero && !IsWindowVisible(tray))
-            {
-                Log("thide ready: taskbar hidden");
-                return;
-            }
-            if (attempts >= 3)
-            {
-                Log("Optional thide not ready: running=" + running + ", taskbar=" + tray);
-                return;
-            }
-            if (tray != IntPtr.Zero && !running) Shortcut("thide", false);
-            attempts++;
-            trayAt = clock.ElapsedMilliseconds + attempts * 1500;
-        }
-
-        internal int TimeoutMs()
-        {
-            long due = trayAt < 0 ? displayAt : displayAt < 0 ? trayAt : Math.Min(trayAt, displayAt);
-            return due < 0 ? Timeout.Infinite : (int)Math.Max(0L, due - clock.ElapsedMilliseconds);
-        }
-
-        internal void RunDue()
-        {
-            if (trayAt >= 0 && clock.ElapsedMilliseconds >= trayAt) CheckTray();
-            if (displayAt >= 0 && clock.ElapsedMilliseconds >= displayAt)
-            {
-                displayAt = -1;
-                Shortcut("DisplayMagician", true);
-            }
-        }
     }
 
     private static string FindAutoHotkey()
@@ -215,13 +113,12 @@ internal static class KomorebiStartup
             while (GetShellWindow() == IntPtr.Zero && wait.ElapsedMilliseconds < 20000)
             {
                 reason = WaitHandle.WaitAny(stopSignals, 150);
-                if (reason != WaitHandle.WaitTimeout) return CompleteStop(reason);
+                if (reason != WaitHandle.WaitTimeout) return CompleteStop();
             }
             if (GetShellWindow() == IntPtr.Zero) throw new InvalidOperationException("Explorer did not become ready");
             Log("Explorer ready");
-            var delayed = new StartupChecks();
             reason = WaitHandle.WaitAny(stopSignals, 0);
-            if (reason != WaitHandle.WaitTimeout) return CompleteStop(reason);
+            if (reason != WaitHandle.WaitTimeout) return CompleteStop();
 
             bool started = false;
             try
@@ -232,7 +129,7 @@ internal static class KomorebiStartup
                 {
                     Log("First launch attempt failed: " + error.Message);
                     reason = WaitHandle.WaitAny(stopSignals, 250);
-                    if (reason != WaitHandle.WaitTimeout) return CompleteStop(reason);
+                    if (reason != WaitHandle.WaitTimeout) return CompleteStop();
                     ids = RunScript(StartCommand).Split(',');
                 }
                 started = true;
@@ -257,7 +154,7 @@ internal static class KomorebiStartup
                             using (var scriptExit = hotkeys == null ? null : new ProcessExit(hotkeys)) {
                                 var signals = new WaitHandle[] { restore, halt, daemonExit, bridgeExit, reload, keysExit, scriptExit };
                                 if (scriptExit == null) Array.Resize(ref signals, 6);
-                                reason = WaitHandle.WaitAny(signals, delayed.TimeoutMs());
+                                reason = WaitHandle.WaitAny(signals);
                             }
                             if (reason == 6) {
                                 int code = hotkeys.ExitCode;
@@ -271,7 +168,6 @@ internal static class KomorebiStartup
                                 }
                                 continue;
                             }
-                            if (reason == WaitHandle.WaitTimeout) { delayed.RunDue(); continue; }
                             if (reason < 2) break;
                             if (reason < 4) throw new InvalidOperationException(reason == 2 ? "Komorebi exited" : "Touchpad bridge exited");
                             if (reason == 5 && recoveredHotkeys && lastRecovery.ElapsedMilliseconds < 10000)
@@ -287,7 +183,7 @@ internal static class KomorebiStartup
                     finally { StopDesktopHotkeys(hotkeys); keys.Dispose(); }
                 }
                 started = false;
-                return CompleteStop(reason);
+                return CompleteStop();
             }
             finally
             {
@@ -296,30 +192,6 @@ internal static class KomorebiStartup
         }
     }
 
-#if LEGACY_LAYOUT
-    private static string Digest(string path)
-    {
-        using (var hash = SHA256.Create())
-        using (var input = File.OpenRead(path)) return Convert.ToBase64String(hash.ComputeHash(input));
-    }
-
-    private static string HotkeyStamp()
-    {
-        return Runtime + "|" + Digest(Path.Combine(Profile, "whkdrc")) + "|" +
-            Digest(Path.Combine(Runtime, "WorkspacePanTrial.ps1")) + "|" + Digest(Path.Combine(Runtime, "whkdrc"));
-    }
-
-    private static void PrepareHotkeys()
-    {
-        string stamp = Path.Combine(Runtime, "logs", "hotkeys.sha256");
-        if (File.Exists(stamp) && File.Exists(Path.Combine(Runtime, "whkdrc")) &&
-            File.ReadAllText(stamp) == HotkeyStamp()) return;
-        Log("Regenerating hotkeys");
-        RunScript("Validate -ManagedStartup");
-        File.WriteAllText(stamp, HotkeyStamp());
-    }
-
-#endif
     private static Process Launch(string path, string arguments, bool capture, string readyToken = null)
     {
         var info = new ProcessStartInfo(path, arguments) {
@@ -412,12 +284,9 @@ internal static class KomorebiStartup
         string bridge = Path.Combine(Bin, "KomorebiTouchpadPan.exe");
         string wm = Path.Combine(Bin, "komorebi.exe");
         foreach (var file in new [] { cli, wm, Whkd, config, bridge, Path.Combine(Runtime, "FocusScrollingColumn.ps1"),
-            Path.Combine(Tools, "komorebic-no-console.exe"), Path.Combine(Profile, "save-komorebi-window-modes.ps1"),
+            Path.Combine(Tools, "komorebic-no-console.exe"), Path.Combine(Bin, "komorebi-shortcuts.exe"), Path.Combine(Profile, "save-komorebi-window-modes.ps1"),
             Path.Combine(Bin, "komorebi-window-action.exe"), Path.Combine(Bin, "komorebi-empty-workspace.exe"), Path.Combine(Bin, "komorebi-remember-float.exe") })
             if (!File.Exists(file)) throw new FileNotFoundException(file);
-#if LEGACY_LAYOUT
-        PrepareHotkeys();
-#endif
         if (!File.Exists(Keys)) throw new FileNotFoundException(Keys);
         Log("Native launch");
         string token = Guid.NewGuid().ToString("N");
@@ -435,7 +304,7 @@ internal static class KomorebiStartup
                 if (pan.WaitForExit(300) || keys.HasExited) throw new InvalidOperationException("Desktop component exited");
                 Probe(bridge, "--self-test-link", 4000);
                 if (daemon.HasExited || keys.HasExited || pan.HasExited) throw new InvalidOperationException("Desktop not stable");
-                string detail = string.Format("Trial daemon {0}, whkd {1}, bridge {2}", daemon.Id, keys.Id, pan.Id);
+                string detail = string.Format("Desktop daemon {0}, whkd {1}, bridge {2}", daemon.Id, keys.Id, pan.Id);
                 File.WriteAllText(Path.Combine(Runtime, "trial-status.json"),
                     "{\"phase\":\"running\",\"detail\":\"" + detail + "\",\"updated\":\"" + DateTimeOffset.UtcNow.ToString("o") + "\"}");
                 return new [] { daemon.Id.ToString(), keys.Id.ToString(), pan.Id.ToString() };
@@ -443,14 +312,10 @@ internal static class KomorebiStartup
         }
     }
 
-    private static int CompleteStop(int reason)
+    private static int CompleteStop()
     {
-#if LEGACY_LAYOUT
-        RunScript(reason == 0 ? "Restore -ManagedCleanup" : "Stop -ManagedCleanup");
-#else
         RunScript("Stop -ManagedCleanup");
-#endif
-        Log(reason == 0 ? "Restored previous version" : "Stopped");
+        Log("Stopped");
         return 0;
     }
 
@@ -496,13 +361,15 @@ internal static class KomorebiStartup
         throw new InvalidOperationException("Expected process was not started: " + name);
     }
 
+    private static readonly object LogLock = new object();
     private static void Log(string message)
     {
-#if LEGACY_LAYOUT
-        string directory = Path.Combine(Runtime, "logs");
-#else
+        lock (LogLock) WriteLog(message);
+    }
+
+    private static void WriteLog(string message)
+    {
         string directory = Path.GetFullPath(Path.Combine(Runtime, "..", "logs"));
-#endif
         try {
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, "task-launcher.log");
