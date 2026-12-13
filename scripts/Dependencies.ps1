@@ -69,9 +69,9 @@ function Build-Komorebi {
     }
     $cargo = Join-Path (Split-Path $rustup) cargo.exe
     $target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $Cache cargo }
-    & $cargo "+$toolchain" build --locked --release --manifest-path "$Repo/vendor/komorebi/Cargo.toml" --target-dir $target -p komorebi -p komorebic -p komorebic-no-console --bins
+    & $cargo "+$toolchain" build --locked --release --manifest-path "$Repo/vendor/komorebi/Cargo.toml" --target-dir $target -p komorebi -p komorebic -p komorebic-no-console -p komorebi-shortcuts --bins
     if ($LASTEXITCODE -ne 0) { throw 'The Komorebi build failed.' }
-    foreach ($name in @('komorebi','komorebic','komorebic-no-console','komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action')) {
+    foreach ($name in @('komorebi','komorebic','komorebic-no-console','komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action','komorebi-shortcuts')) {
         Copy-Item -LiteralPath "$target/release/$name.exe" -Destination $Destination
     }
 }

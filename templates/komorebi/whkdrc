@@ -16,10 +16,10 @@ alt + q                 : & '@@BIN@@/komorebic-no-console.exe' close
 alt + m                 : & '@@BIN@@/komorebic-no-console.exe' minimize
 
 # Focus windows
-alt + a                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction left
-alt + s                 : & '@@BIN@@/komorebic-no-console.exe' focus down
-alt + w                 : & '@@BIN@@/komorebic-no-console.exe' focus up
-alt + d                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction right
+alt + ctrl + a          : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction left
+alt + ctrl + s          : & '@@BIN@@/komorebic-no-console.exe' focus down
+alt + ctrl + w          : & '@@BIN@@/komorebic-no-console.exe' focus up
+alt + ctrl + d          : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction right
 alt + shift + oem_4     : & '@@BIN@@/komorebic-no-console.exe' cycle-focus previous # oem_4 is [
 alt + shift + oem_6     : & '@@BIN@@/komorebic-no-console.exe' cycle-focus next # oem_6 is ]
 
@@ -62,8 +62,8 @@ alt + y                 : & '@@BIN@@/komorebic-no-console.exe' flip-layout verti
 # Workspaces
 alt + n                 : & '@@RUNTIME@@/bin/komorebi-empty-workspace.exe' focus
 alt + shift + n         : & '@@RUNTIME@@/bin/komorebi-empty-workspace.exe' move
-alt + ctrl + w          : & '@@BIN@@/komorebic-no-console.exe' cycle-workspace previous
-alt + ctrl + s          : & '@@BIN@@/komorebic-no-console.exe' cycle-workspace next
+alt + w                 : & '@@BIN@@/komorebic-no-console.exe' cycle-workspace previous
+alt + s                 : & '@@BIN@@/komorebic-no-console.exe' cycle-workspace next
 alt + ctrl + shift + a  : & '@@BIN@@/komorebic-no-console.exe' cycle-move-to-workspace previous
 alt + ctrl + shift + d  : & '@@BIN@@/komorebic-no-console.exe' cycle-move-to-workspace next
 
@@ -86,7 +86,7 @@ alt + shift + 6         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace
 alt + shift + 7         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 6
 alt + shift + 8         : & '@@BIN@@/komorebic-no-console.exe' move-to-workspace 7
 
-# Scrolling: Niri-style focus and move aliases. WASD remains available.
+# Scrolling: Niri-style focus and move aliases. Ctrl+WASD focuses, Shift+WASD moves.
 alt + h                 : & '@@RUNTIME@@/FocusScrollingColumn.ps1' -Direction left
 alt + j                 : & '@@BIN@@/komorebic-no-console.exe' focus down
 alt + k                 : & '@@BIN@@/komorebic-no-console.exe' focus up
@@ -97,7 +97,9 @@ alt + shift + k         : & '@@BIN@@/komorebic-no-console.exe' move up
 alt + shift + l         : & '@@BIN@@/komorebic-no-console.exe' move right
 
 # Pan, column size, and column-local window organization
+alt + a                 : & '@@BIN@@/komorebic-no-console.exe' pan left
 alt + ctrl + left       : & '@@BIN@@/komorebic-no-console.exe' pan left
+alt + d                 : & '@@BIN@@/komorebic-no-console.exe' pan right
 alt + ctrl + right      : & '@@BIN@@/komorebic-no-console.exe' pan right
 alt + c                 : & '@@BIN@@/komorebic-no-console.exe' center-focus
 alt + f                 : & '@@BIN@@/komorebic-no-console.exe' scrolling-layout-full-width
