@@ -1,10 +1,29 @@
-# Komorebi + YASB 桌面配置
+# Komorebi + YASB · Windows 11 滚动桌面
 
-这套配置面向 Windows 11 x64。工作区 I 默认双列 Scrolling，其他工作区默认 Vertical Stack。Cosmic 风格顶栏用连起来的浅色高亮标记当前视口，并在应用全屏时自动避让。托盘的「更多」默认折叠。包含同区与跨区 Alt+Tab、三指横纵跟手、纵滑入场透明度、边缘拖动实时调整和 Scrolling 列宽恢复。
+[![点击观看 60 秒实机演示。三指横滑浏览六列窗口，顶栏高亮标出当前两列。](docs/media/scrolling.webp)](https://cdn.jsdelivr.net/gh/JoyZ2Z/komorebi-yasb-desktop@main/docs/media/showcase-v3.mp4)
 
-## 安装
+**[▶ 观看 60 秒实机演示](https://cdn.jsdelivr.net/gh/JoyZ2Z/komorebi-yasb-desktop@main/docs/media/showcase-v3.mp4)** · [下载 MP4 · 9.2 MB](https://github.com/JoyZ2Z/komorebi-yasb-desktop/raw/refs/heads/main/docs/media/showcase-v3.mp4) · [中文字幕](docs/media/showcase-v3.zh-CN.srt)
 
-在 Windows 11 x64 上安装 Git，克隆仓库后从普通桌面账户运行安装程序。
+把终端、编辑器和浏览器排成一行。屏幕一次看两列，三指横滑就能找到旁边的窗口。想把文档和终端放在一起，可以让它们在同一列上下平分，旁边的编辑器仍然占满整列高度。
+
+[快速安装](#快速安装) · [常用操作](#常用操作) · [自定义设置](#自定义设置) · [检查与恢复](#检查与恢复) · [完整指南](docs/guide.md)
+
+## 视频导览
+
+| 时间 | 画面 | 操作 |
+| --- | --- | --- |
+| 00:01 | Scrolling | 在六列之间来回滑动。顶栏的长框跟随当前可见的两列。 |
+| 00:12 | 窗口管理 | 从顶栏启动终端，拖宽、最小化、还原，再关闭。 |
+| 00:20 | 同列分屏 | 上下换位、拆回独立列，再用四指交换左右两列。 |
+| 00:31 | BSP、VST、RVS | 放大单窗、恢复分区，比较主窗口在左和在右的布局。 |
+| 00:39 | Scratchpad | 在一个工作区收起清单，换到另一个工作区再召回。 |
+| 00:46 | 全屏与顶栏 | 全屏时下滑预览、反向退回或切走，最后查看处理器、内存和电池。 |
+
+演示使用了四种布局。全新安装时，工作区 I 默认使用 Scrolling，只有一列时占满可用宽度，有两列后默认并排。其余工作区默认使用 Vertical Stack。可在 [布局模板](templates/komorebi/komorebi.json) 中分别设置。
+
+## 快速安装
+
+准备一台 **Windows 11 x64** 电脑和 Git。在普通用户的终端中执行以下命令。首次安装需要联网，构建工具可能请求管理员授权。
 
 ```powershell
 git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git
@@ -12,128 +31,60 @@ cd komorebi-yasb-desktop
 .\setup.cmd
 ```
 
-安装位置默认为 `%LOCALAPPDATA%\KomoDesk`。首次运行需要联网，并可能出现 Visual Studio Build Tools 的 UAC 提示。安装脚本用 Rust 1.96.0 构建 Komorebi 及三个辅助程序，从官方发行包取得 whkd 0.2.10，再用 Python 3.15 构建固定的 YASB 3.0.0 Dev。下载和构建缓存放在同级的 `KomoDesk-build-cache`，便于重试。`Komorebi DWM` 登录任务直接调用 `KomorebiStartup.exe`。它在桌面就绪后静默启动 Komorebi、whkd 和触控板桥，正常冷启动由 C# 直接拉起，PowerShell 7 用于恢复、重载快捷键及合并写入模式偏好。`YASB Reborn` 独立启动并连接 Komorebi。
+默认安装到 `%LOCALAPPDATA%\KomoDesk` 下的新目录。安装程序会构建本仓库的 Komorebi、配置 YASB 和 whkd，注册两个登录任务，并更新当前用户的触控板手势映射。
 
-如果有旧快照中的官方 YASB 安装包，可以跳过 YASB 的源码构建。脚本会校验原包，并从缓存或网络读取固定版本的源码来应用全屏联动补丁。源码缺失或校验失败时会在注册启动项前停止。
+- **只预览配置**时在克隆后用 `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` 代替最后一行。此模式只准备配置和快捷方式，不启动桌面或注册任务。
+- **使用触控板**时，三指跟手滑动需要 Windows Precision Touchpad。如果仍触发系统手势，注销后重新登录。
+- **使用左 Win、Alt+Z 和 Alt 拖动**需要另装 AutoHotkey v2。启用后，短按左 Win 用于 Scratchpad，Win+1 和 Win+2 也会被接管。用 Ctrl+Esc 或右 Win 打开开始菜单。
 
-```powershell
-.\setup.cmd -YasbMsi 'E:\Backup\yasb-dev-x64.msi'
-```
-
-已安装的固定应用会在本机重新创建快捷方式。One Commander、VS Code 和 Codex 需要单独安装。便携版 LX Music 可用 `-LxMusicExe 'D:\Apps\lx-music-desktop.exe'` 让媒体栏右键重新打开播放源。三指跟手需要 Windows Precision Touchpad。如果登录当前会话时 Windows 仍响应之前的原生滑动设置，注销再登录一次。
-
-## 自定义设置
-
-在安装目录使用 PowerShell 7 运行 `.\komodesk.ps1`。仓库根目录的同名脚本默认编辑安装模板。也可显式指定 `-Root <安装目录或仓库目录>`，优先级高于环境变量 `KOMODESK_ROOT`。无需联网或常驻进程。
-
-```powershell
-.\komodesk.ps1 doctor -Json
-.\komodesk.ps1 paths
-.\komodesk.ps1 keys Alt+Q
-.\komodesk.ps1 keys Alt+Q Alt+B            # 只预览
-.\komodesk.ps1 keys Alt+Q Alt+B -Apply
-.\komodesk.ps1 motion                      # pill、hover、press 时长，单位为毫秒
-.\komodesk.ps1 motion pill 165 -Apply
-.\komodesk.ps1 layout                      # alpha 非焦点不透明度、gap 窗口内边距、margin 工作区边距
-.\komodesk.ps1 pad                         # 当前规则
-.\komodesk.ps1 pad add Example.exe -Apply
-.\komodesk.ps1 pad remove Example.exe -Apply
-.\komodesk.ps1 switch off -Apply           # 关闭 Alt+Tab 浮窗自动收起
-.\komodesk.ps1 switch on -Apply
-.\komodesk.ps1 undo layout -Apply
-```
-
-写入需要 `-Apply`。工具只改配置文件。快捷键用原 Alt+O 重载，Komorebi 配置用 Alt+Shift+O 重载，YASB 按原来的文件监听设置更新。新增规则在下次创建匹配的主窗口时生效。快捷键仅支持 whkd 的常用键位，会检查文件内冲突和部分保留键，不改 AutoHotkey 的左 Win、Win+数字或 Alt+Z。其他软件占用的组合键仍需自行确认。
-
-每个文件保留上一次修改前的副本，放在 `%LOCALAPPDATA%\KomoDesk-History`。操作 `pad`、`layout`、`switch` 共用 komorebi.json，用 `undo layout` 回退。hover 和 press 共用一个文件。修改后如果其他程序又写了同一文件，工具会停止回退。用 `.\tests\Test-KomoDesk.ps1` 在临时目录测试。
+已有安装时，请先阅读[升级与恢复说明](docs/guide.md#检查与恢复)，保留自己的 `profiles`。
 
 ## 常用操作
 
-| 操作 | 快捷键或手势 |
+| 想做什么 | 手势或按键 |
 | --- | --- |
-| 左右查看 Scrolling 列 | 三指横滑或 Alt+Ctrl+方向键 |
-| 上下切换工作区 | 三指纵滑，或 Alt+数字键直达 |
+| 左右查看 Scrolling 列 | 三指横滑或 Alt+Ctrl+←/→ |
+| 上下切换工作区 | 三指纵滑、Alt+Ctrl+W/S，或 Alt+数字键直达 |
 | 聚焦相邻窗口 | Alt+W/A/S/D |
+| 移动窗口或 Scrolling 列 | Alt+Shift+W/A/S/D。四指横滑交换左右列 |
+| 与左邻窗合为一列 / 拆回独立列 | Alt+Shift+← / Alt+Shift+G |
+| 调整列宽 / 切换整列满宽 | 左 Alt + 鼠标左键横拖 / Alt+F |
 | 最小化当前窗口，再按还原刚才收起的窗口 | Alt+Z |
 | 只最小化当前窗口 | Alt+M |
-| 移动窗口或 Scrolling 列 | Alt+Shift+W/A/S/D |
 | 切换并记住应用的平铺或浮动 | Alt+T |
 | 临时切换平铺或浮动 | Alt+Shift+T |
 | 切换工作区新开窗口的浮动模式 | Alt+Ctrl+T |
+| 切换单窗放大（Monocle） | Alt+Shift+F |
 | 最近空工作区 | Alt+N |
 | 移动窗口到最近的空工作区 | Alt+Shift+N |
-| 检查完整快捷键 | [whkdrc](templates/komorebi/whkdrc) |
+| 查看 whkd 快捷键 | Alt+I 或 [whkdrc](templates/komorebi/whkdrc) |
 
-横纵三指手势由触控板桥交给 Komorebi，使用原生窗口移动和 DWM 合成。Alt+Tab 选中同一 Scrolling 工作区的屏外窗口时，视口会滑过去。选中其他工作区的窗口时，会进入它原来的工作区并聚焦对应窗口。安装程序恢复已验证的 Windows 高级手势映射，三指的四个原生滑动方向设为无，交由 Komorebi 处理。
+**顶栏从左到右**依次显示平铺窗口、普通浮窗和 Scratchpad。最小化的图标会变暗，点击即可恢复。Alt+Tab 选中屏外窗口时，视口会滑到对应位置。选中其他工作区的窗口时，会切到它所在的工作区。
 
-## 应用全屏与工作区
+**普通浮窗**留在原工作区。**Scratchpad** 可以跨工作区召回。按 Win+1 加入并收起，短按左 Win 召回或隐藏，用 Win+· 轮换，按 Win+2 移出。微信和 LX Music 默认在启动时自动加入。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
 
-视频、幻灯片等原生全屏窗口留在原工作区。三指纵滑时全屏画面跟手移动，反向取消会恢复原位。普通区与全屏区之间切换时顶栏随手势淡入淡出，两个全屏区之间保持隐藏。退出全屏后继续使用原来的布局。
+## 自定义设置
 
-## 浮窗与 Scratchpad
+在 PowerShell 7 中进入安装目录，先检查环境，再预览修改。仓库根目录里的同名工具默认编辑模板。
 
-普通浮窗属于所在工作区。点击平铺窗口可以把输入焦点交给它，浮窗仍叠在平铺窗口上面。切区时普通浮窗随原工作区隐藏，切回后恢复。全屏、最大化和 Monocle 优先。Komorebi 为当前工作区的可见浮窗临时开启 Windows 置顶。收起、跨区隐藏、转为平铺或正常退出时，会解除自己添加的置顶，保留应用原有的置顶设置。异常退出后，下次启动会尝试清理残留标记。
+```powershell
+Set-Location "$env:LOCALAPPDATA\KomoDesk"
+.\komodesk.ps1 doctor
+.\komodesk.ps1 keys Alt+Q Alt+B
+.\komodesk.ps1 motion
+.\komodesk.ps1 pad
+```
 
-Ditto 等弹窗在前台时，同屏由 Komorebi 置顶的普通浮窗和 Scratchpad 会暂时让位。弹窗关闭或焦点回到普通窗口时恢复置顶。应用自行设置的置顶保持原样。
-
-微信和 LX Music 的主窗口启动时会直接加入 Scratchpad 并保持展开。单按左 Win 收起，再按一次可在当前工作区召回。其他应用仍可按 Win+1 手动加入。此规则不会自动启动应用。
-
-白名单在当前配置的 `scratchpad_rules`，安装模板见 [komorebi.json](templates/komorebi/komorebi.json)。每组内的进程名、窗口类和标题条件需要同时符合，组与组之间任意一组匹配即可。只处理可托管的主窗口，跳过有所有者的弹窗、工具窗和常规对话框。删除对应组可取消后续自动加入，空数组关闭自动加入。
-
-| 按键 | 作用 |
-| --- | --- |
-| 单按左 Win | 全部隐藏时叫出最近使用的一个，有显示的成员时收起 |
-| Win+· | 按住 Win，点按 Esc 下方、数字 1 左边的键，循环到下一个成员，每次只显示一个 |
-| Win+1 | 把当前受管理的主窗口加入并收起 |
-| Win+2 | 移出当前显示且聚焦的成员，留在当前工作区，尽量恢复加入前的平铺或浮动模式 |
-
-轮换键按实体键位置识别。Win+1 和 Win+2 使用主键盘数字行，会替代系统启动任务栏前两个应用的快捷键。Win+Esc 和 Win+空格保留系统功能。
-
-顶栏中间按窗口类型分区，只显示非空分区。最小化时图标变淡，点击图标可以还原。
-
-| 位置 | 窗口 | 排列和恢复 |
-| --- | --- | --- |
-| 左侧 | 平铺 | 跟随 Komorebi 的布局顺序。VST 的主窗排第一，右侧从上到下排列。交换窗口时图标跟着换位，单纯切焦点不会重排。 |
-| 中间 | 普通浮窗 | 由分隔线区分，图标不叠加角标。最小化后仍在这一组，切到其他工作区时不显示。 |
-| 右侧青框 | Scratchpad | 可以跨工作区召唤，只有当前焦点成员高亮。点击图标可以单独叫出或收起。从浮窗通过 Alt+Tab 返回平铺时默认收起。三指纵滑、Alt+数字等普通切区操作仍会收起，取消手势则留在原区。 |
-
-收起的 Scratchpad 窗口在顶栏保留图标，从 Windows 原生 Alt+Tab 列表隐藏。展开后它可以参与 Alt+Tab。鼠标点击平铺窗口仍保留置顶。默认开启 `hide_floats_on_alt_tab`，使用 Alt+Tab 从浮窗切到平铺窗口时，原工作区的普通浮窗最小化，展开的 Scratchpad 成员收起。切到其他浮窗、切换两个平铺窗口或取消选择不触发。关闭该选项可保留原来的置顶行为。应用自身的全屏、最大化和 Monocle 仍优先。若应用拒绝隐藏，管理器保留 Cloak 并记录警告，此时系统切换器可能仍显示它。
-
-平铺窗口最小化后，图标留在原工作区的平铺组，切走再回来仍保留位置。例如 VST 中依次有 A、B、C，最小化主窗 A 后，B 暂时占据主位。还原 A 后，A 回到主位，B、C 回到右侧。若期间关闭或移动了其他窗口，程序会根据仍存在的相邻窗口确定插入位置。
-
-同一次 Windows 登录期间正常重启 Komorebi 时，程序会核对窗口句柄、进程 ID 和最小化状态，尝试恢复仍存在的最小化窗口的归属和顺序。安装到新电脑时不会恢复旧电脑上运行的窗口。
-
-Scratchpad 按窗口登记。Win+2 手动移出后，本次 Komorebi 运行期间同一窗口再次显示不会被自动加入，仍可用 Win+1 主动加入。关闭并重建窗口时重新匹配。正常重启 Komorebi 时会尝试恢复同一登录会话内仍有效的成员和收放状态，并检查当前工作区可见的主窗口。对已召出的成员按 Alt + T 或 Alt + Shift + T 转为平铺，也会将它移出 Scratchpad。前者会记住应用偏好，后者只改本次。
-
-Alt+Z 按显示器和工作区分别记住一个窗口，不设还原时限。切到另一个工作区时不会带走它。手动还原或关闭后，下一次 Alt+Z 作用于当前窗口。按住 Z 不会连续最小化。重启快捷键脚本会清空记忆。
-
-启用桌面快捷键时，短按左 Win 在松开时切换 Scratchpad。要打开开始菜单，请用 Ctrl+Esc 或右 Win。其他未绑定的 Win 组合键沿用系统行为。长按超过 550 毫秒会取消本次单按。
-
-这些快捷键和 Alt + 左键调宽共用 [AltResize.ahk](runtime/AltResize.ahk)，启动器依次查找 `%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe` 和 `%LOCALAPPDATA%\Programs\AutoHotkey\v2\AutoHotkey64.exe`。移植时需另行安装该依赖。缺少脚本或解释器时，启动器会跳过这些快捷键并记录原因，其他桌面功能继续启动。
+修改命令需要加 `-Apply` 才会写入。修改快捷键后用 Alt+O 重载，修改 Komorebi 配置后用 Alt+Shift+O 重载。[查看动效、间距、白名单与回退命令](docs/guide.md#自定义设置)
 
 ## 检查与恢复
 
-- `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` 生成配置和本机快捷方式。这个模式不运行程序，也不注册登录任务。
-- `.\setup.cmd -BuildOnly -Root C:\Temp\KomoDesk-build` 另构建并封装程序，供隔离验证。
-- 默认安装会创建 `Komorebi DWM` 和 `YASB Reborn` 两项登录任务。使用 `-NoStart` 可以延迟到下次登录再启动。已有同名任务时，先迁移或卸下旧桌面。
-- 检查 Komorebi、whkd 和触控板连接，运行 `pwsh -NoProfile -File "$env:LOCALAPPDATA\KomoDesk\runtime\WorkspacePanTrial.ps1" -Mode Health`。启动器日志为 `logs/task-launcher.log`，桌面集成日志在 `profiles/yasb`。
-- 重装系统或换电脑时，从 GitHub 克隆 `main` 后运行 `setup.cmd`，即可重建新版启动器及完整配置。升级前备份 `profiles`，其中可能包含后来写入的浮动偏好。Git 标签保留历史版本。
-- 用 `.\Restore-Startup.ps1 -Root <安装目录> -VerifyOnly` 核对本地构建的 Komorebi 和 YASB 是否与安装记录一致，并检查配置文件。验证不会写入任务或触控板设置，也适用于 `-BuildOnly` 生成的目录。白名单等个性化设置不参与文件哈希校验。恢复自启动不会升级旧程序。旧版目录请用对应版本的脚本恢复，重装新版请用新版 setup.cmd 和新目录。
-- 已完成安装时，可用 `pwsh -ExecutionPolicy Bypass -File .\Restore-Startup.ps1` 恢复两项登录任务和安装时的触控板映射。自定义安装目录时加 `-Root`。用 `-NoStart` 将首次启动留到下一次登录。
-- `.\setup.cmd -Root C:\Temp\KomoDesk-other` 可指定安装位置。安装程序要求新目录，以避免覆盖现有设置。登录任务指向安装目录，所以搬移目录后需要重新安装。
-- 移除本仓库安装的登录任务并恢复安装前的触控板设置，运行 `pwsh -ExecutionPolicy Bypass -File .\Remove-Startup.ps1`。该脚本保留安装目录。
+从仓库根目录用 PowerShell 7 运行下列脚本。自定义安装目录时加 `-Root <安装目录>`。
 
-公开仓库包含可移植配置、修改过的 Komorebi 源码和启动器源码。安装程序从固定提交构建 YASB，或使用自行保存的同版本官方 MSI。两种方式都加载同一套视口和托盘补丁。原生软件及字体各自适用上游许可。
+| 目的 | 命令 |
+| --- | --- |
+| 只检查安装文件 | `.\Restore-Startup.ps1 -VerifyOnly` |
+| 恢复登录任务和触控板映射 | `.\Restore-Startup.ps1` |
+| 停止本套桌面、移除登录任务并恢复手势，保留安装目录 | `.\Remove-Startup.ps1` |
 
-- [Komorebi 上游基线 72aa4c97](https://github.com/LGUG2Z/komorebi/tree/72aa4c97ade72b802a008bdba4bf59cca04df665) · [随源码保留的许可](vendor/komorebi/LICENSE.md)
-- [YASB 固定提交 6c57d5f0](https://github.com/amnweb/yasb/tree/6c57d5f04035bdf2ca7da714ce5ff43fac276882) · [YASB 许可](THIRD_PARTY/YASB-LICENSE.txt)
-- [whkd v0.2.10](https://github.com/LGUG2Z/whkd/releases/tag/v0.2.10) · [Nerd Fonts v3.5.1](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) · [Python 3.15.0 NuGet 包](https://www.nuget.org/packages/python/3.15.0)
-
-## 稳定性和验证
-
-- 正常登录使用事件等待。启动器、触控板桥、快捷键和窗口管理器分别保持一个实例。两项启动任务优先级为 4。额外应用只会从本机已有的快捷方式启动，仓库不分发用户的快捷方式。
-- 标准布局使用 runtime/bin 和 profiles。旧版分目录桌面可以用同一份 KomorebiStartup.cs 加编译选项 /define:LEGACY_LAYOUT，沿用其原有任务、工具路径和恢复脚本。普通安装不要启用该选项。
-- 便携版程序可传入 -OneCommanderExe、-CodexExe 和 -LxMusicExe。未识别的可选应用会给出警告。Alt+T 使用配置旁的 save-komorebi-window-modes.ps1 批量保存，Alt+Shift+T 仍然是临时切换。
-- 安装及恢复会先检查必要文件。正常启动后检查进程、管理器状态、手势桥及 YASB 首个有效监视器快照。-NoStart 只配置，延后运行验证。-PrepareOnly 可在新目录预览配置，不会注册登录任务。
-- 在仓库根目录运行 Python 3.15 的 `python -I -B tests/test_feed.py` 和 Node.js 的 `node tests/stack-actions.cjs` 可离线回放状态及模拟焦点切换。安装 PyQt6 后可用 `python -I -B tests/test_taskbar_transition.py` 离屏检查工作区过渡及分区顺序。用 AutoHotkey v2 运行 `tests/Test-AltResize.ahk` 可验证调宽区域、Alt+Z 和左 Win 单按状态。用 PowerShell 7 运行 `./tests/Test-Portable.ps1 -Root <隔离目录>` 可检查已准备的配置及缺件拦截，成品目录加 `-Built`。
-- Rust 源码在 vendor/komorebi，使用 Rust 1.96 MSVC 和 Cargo.lock。窗口管理集成测试可能操作桌面，应在专用 Windows 测试会话中执行。发布前验证普通切焦点、快速三指往返、取消、跨区 Alt+Tab、单列拆分、Stack、全屏恢复及 YASB 断开重连。
+换电脑或重装系统时重新克隆并运行 `setup.cmd`。恢复脚本只适用于已有安装。更多内容见[构建与排错](docs/guide.md#检查与恢复)、[离线验证](docs/guide.md#稳定性和验证)和[上游版本与许可](docs/guide.md#上游版本与许可)。
