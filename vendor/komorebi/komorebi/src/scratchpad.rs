@@ -4,7 +4,8 @@ use crate::core::ScratchpadAction as Action;
 use crate::window::Window;
 use crate::window_manager::WindowManager;
 use crate::windows_api::WindowsApi;
-use crate::workspace::WorkspaceLayer;
+use crate::windows_api::float_layer::{exclude_parked, reveal_parked};
+use crate::workspace::{Workspace, WorkspaceLayer};
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -76,6 +77,7 @@ impl Scratchpad {
     pub(crate) fn restore_on_exit(&mut self) {
         for e in self.entries.drain(..) {
             if e.hidden && e.live() {
+                reveal_parked(e.hwnd);
                 Window::from(e.hwnd).restore_real(false);
             }
         }
@@ -117,7 +119,52 @@ impl Scratchpad {
     }
 }
 
+// Remove only this member. Never change focus in a workspace where a
+// different float is active and never move a tile or its container.
+fn detach_float(ws: &mut Workspace, h: isize) {
+    if !ws.floating_windows().iter().any(|w| w.hwnd == h) {
+        return;
+    }
+    let keep = ws.focused_floating_window().map(|w| w.hwnd);
+    ws.floating_windows_mut().retain(|w| w.hwnd != h);
+    let idx = ws
+        .floating_windows()
+        .iter()
+        .position(|w| Some(w.hwnd) == keep)
+        .unwrap_or_else(|| ws.floating_windows().len().saturating_sub(1));
+    ws.floating_windows.focus(idx);
+    if ws.floating_windows().is_empty() {
+        ws.layer = WorkspaceLayer::Tiling;
+    }
+}
+
 impl WindowManager {
+    fn detach_pad_float(&mut self, h: isize) {
+        for monitor in self.monitors_mut() {
+            for ws in monitor.workspaces_mut() {
+                detach_float(ws, h);
+            }
+        }
+    }
+
+    // Transfer shown members before loading the target. The outgoing hide
+    // never sees them, and the target tile retains the keyboard focus.
+    pub(crate) fn carry_pad_to(&mut self, m: usize, desk: usize) {
+        let shown: Vec<_> = self
+            .scratchpad
+            .entries
+            .iter()
+            .filter(|e| !e.hidden && (cfg!(test) || e.live()))
+            .map(|e| e.hwnd)
+            .collect();
+        for h in shown {
+            self.detach_pad_float(h);
+            self.monitors_mut()[m].workspaces_mut()[desk]
+                .floating_windows_mut()
+                .push_back(Window::from(h));
+        }
+    }
+
     pub(crate) fn retire_pad(&mut self, h: isize) {
         if self.scratchpad.parked(h) {
             let mut hidden = crate::HIDDEN_HWNDS.lock();
@@ -135,30 +182,30 @@ impl WindowManager {
         let Some(e) = self.scratchpad.get(h) else {
             return Ok(());
         };
-        if e.hidden || !e.live() {
+        if !e.live() {
             return Ok(());
         }
-        let ws = self.focused_workspace_mut()?;
-        if !ws.floating_windows().iter().any(|w| w.hwnd == h) {
+        if e.hidden {
+            // Repair a native re-show which raced the parked flag.
+            if WindowsApi::is_window_visible(h) {
+                exclude_parked(h);
+            }
             return Ok(());
         }
-        let keep = ws.focused_floating_window().map(|w| w.hwnd);
+        // The shell may have activated a member between workspaces. Its
+        // membership, not the current workspace's float list, owns the hide.
         let win = Window::from(h);
         if !win.try_hide(true) {
-            // Keep a failed hide managed. An existing entry can be retried.
             return Ok(());
         }
-        ws.remove_window(h)?;
-        ws.minimized_origins.remove(&h);
-        let idx = ws
-            .floating_windows()
-            .iter()
-            .position(|w| Some(w.hwnd) == keep)
-            .unwrap_or_else(|| ws.floating_windows().len().saturating_sub(1));
-        ws.floating_windows.focus(idx);
-        if ws.floating_windows().is_empty() {
-            ws.layer = WorkspaceLayer::Tiling;
+        if !exclude_parked(h) {
+            tracing::warn!(
+                h,
+                "could not hide parked HWND from switcher; keeping shell cloak"
+            );
         }
+        self.detach_pad_float(h);
+        self.forget_minimized_window(h);
         self.scratchpad.mark(h, true);
         Ok(())
     }
@@ -290,14 +337,27 @@ impl WindowManager {
         if self.pan_active || self.workspace_pan.is_some() || self.is_paused {
             return Ok(());
         }
-        let ws = self.focused_workspace()?;
-        if ws.monocle_container.is_some() || ws.maximized_window.is_some() {
-            return Ok(());
-        }
         for e in self.scratchpad.entries.clone() {
             if !e.live() {
                 self.retire_pad(e.hwnd);
+            } else if matches!(action, Action::Recent)
+                && e.hidden
+                && WindowsApi::is_window_visible(e.hwnd)
+                && WindowsApi::is_window_cloaked(e.hwnd).is_ok_and(|v| !v)
+                && !WindowsApi::is_iconic(e.hwnd)
+            {
+                // Win must retract a member that was externally unhidden even
+                // if no foreground event made it through the shell switcher.
+                self.scratchpad.mark(e.hwnd, false);
             }
+        }
+        // The global hide command must still work over a maximized tile.
+        if matches!(action, Action::Recent) && self.scratchpad.entries.iter().any(|e| !e.hidden) {
+            return self.park_scratchpad(true);
+        }
+        let ws = self.focused_workspace()?;
+        if ws.monocle_container.is_some() || ws.maximized_window.is_some() {
+            return Ok(());
         }
         match action {
             Action::Add(h) => return self.add_pad(h),
@@ -331,6 +391,7 @@ impl WindowManager {
                 continue;
             }
             let w = Window::from(h);
+            self.detach_pad_float(h);
             if self
                 .monitors()
                 .iter()
@@ -338,7 +399,11 @@ impl WindowManager {
             {
                 continue;
             }
+            if !reveal_parked(h) {
+                continue;
+            }
             if !w.restore_real(false) {
+                exclude_parked(h);
                 continue;
             }
             if w.is_miminized() {
@@ -387,6 +452,81 @@ mod tests {
         assert_eq!(pad.desired(Action::Recent), Some(vec![2]));
         pad.forget(2);
         assert_eq!(pad.desired(Action::Recent), Some(vec![3]));
+    }
+    #[test]
+    fn carry_and_retract_are_idempotent_with_a_stale_owner() {
+        let socket = std::path::PathBuf::from(format!("pad-{}.sock", uuid::Uuid::new_v4()));
+        let (_, rx) = crossbeam_channel::bounded(1);
+        let mut wm = WindowManager::new(rx, Some(socket.clone())).unwrap();
+        let mut monitor = crate::monitor::new(
+            0,
+            Default::default(),
+            Default::default(),
+            "x".into(),
+            "y".into(),
+            "z".into(),
+            None,
+        );
+        monitor.focus_workspace(1).unwrap();
+        for (i, w) in monitor.workspaces_mut().iter_mut().enumerate() {
+            w.floating_windows_mut().push_back(Window::from(-11));
+            w.floating_windows_mut()
+                .push_back(Window::from(-20 - i as isize));
+            w.floating_windows.focus(1);
+            w.layer = WorkspaceLayer::Tiling;
+        }
+        wm.monitors_mut().push_back(monitor);
+        wm.scratchpad.register(-11, 1, false);
+        wm.scratchpad.register(-12, 1, false);
+        wm.scratchpad.register(-13, 1, true);
+        wm.scratchpad.mark(-12, true);
+        for i in (0..128).map(|v| (v / 2) % 2) {
+            wm.carry_pad_to(0, i);
+            for (idx, ws) in wm.monitors()[0].workspaces().iter().enumerate() {
+                let ids = ws
+                    .floating_windows()
+                    .iter()
+                    .map(|w| w.hwnd)
+                    .collect::<Vec<_>>();
+                let normal = -20 - idx as isize;
+                assert_eq!(
+                    ids,
+                    if idx == i {
+                        vec![normal, -11, -13]
+                    } else {
+                        vec![normal]
+                    }
+                );
+                assert_eq!(ws.focused_floating_window().unwrap().hwnd, normal);
+                assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+            }
+            assert_eq!(wm.scratchpad.desired(Action::Recent), Some(vec![]));
+        }
+        for h in [-11, -13] {
+            wm.detach_pad_float(h);
+            wm.scratchpad.mark(h, true);
+        }
+        assert_eq!(wm.scratchpad.desired(Action::Recent), Some(vec![-13]));
+        assert!(
+            wm.monitors()[0]
+                .workspaces()
+                .iter()
+                .all(|w| w.floating_windows().len() == 1)
+        );
+        drop(wm);
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn detach_last_float_returns_to_tiling_and_preserves_unrelated_desks() {
+        let mut ws = Workspace::default();
+        ws.floating_windows_mut().push_back(Window::from(-1));
+        ws.layer = WorkspaceLayer::Floating;
+        detach_float(&mut ws, -2);
+        assert_eq!(ws.layer, WorkspaceLayer::Floating);
+        detach_float(&mut ws, -1);
+        assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+        assert!(ws.floating_windows().is_empty());
     }
     #[test]
     fn explicit_membership_only() {

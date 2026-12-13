@@ -46,6 +46,13 @@ fn owns_event_target(workspace: &Workspace, hwnd: isize, shell_selection: bool) 
         || (shell_selection && workspace.minimized_origins.contains_key(&hwnd))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionSource {
+    Switcher,
+    RestoredFloat,
+    Background,
+}
+
 fn should_skip_focus_change(foreground_hwnd: Option<isize>, window_hwnd: isize) -> bool {
     matches!(foreground_hwnd, Some(hwnd) if hwnd != window_hwnd)
 }
@@ -432,22 +439,39 @@ impl WindowManager {
         if self.scratchpad.parked(hwnd) {
             let before = State::from(self.as_ref());
             match event {
-                WindowManagerEvent::Hide(..) if event.window().is_visible() => return Ok(()),
+                // SWP_HIDEWINDOW sends an ordinary Hide event, not a close.
+                WindowManagerEvent::Hide(..)
+                    if event.window().is_visible()
+                        || crate::windows_api::float_layer::parked_by_us(hwnd) =>
+                {
+                    return Ok(());
+                }
                 WindowManagerEvent::Destroy(..)
                 | WindowManagerEvent::Unmanage(..)
                 | WindowManagerEvent::Hide(..) => {
                     if self.scratchpad.owns(hwnd) {
+                        crate::windows_api::float_layer::reveal_parked(hwnd);
                         event.window().restore_real(false);
                     }
                     self.retire_pad(hwnd);
                 }
-                _ if (legacy_switcher_selection
-                    || (native_foreground && !event.window().is_cloaked().unwrap_or(true)))
+                _ if native_foreground
+                    && event.window().is_visible()
+                    && !event.window().is_cloaked().unwrap_or(true)
                     && WindowsApi::foreground_window().ok() == Some(hwnd) =>
                 {
                     self.switcher_active = false;
                     self.cancel_workspace_pan()?;
                     self.run_pad(crate::core::ScratchpadAction::Activate(hwnd))?;
+                }
+                // Ignore stale native switcher selections. An app can show
+                // its own parked HWND without an actual foreground activation.
+                WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
+                    if event.window().is_visible()
+                        && event.window().is_cloaked().unwrap_or(false) =>
+                {
+                    crate::windows_api::float_layer::exclude_parked(hwnd);
+                    return Ok(());
                 }
                 _ => return Ok(()),
             }
@@ -758,7 +782,12 @@ impl WindowManager {
             reconciled_focus = true;
         } else if let Some(target) = switcher_target.or(float_home) {
             self.cancel_workspace_pan()?;
-            self.perform_reconciliation(event.window(), target, true)?;
+            let source = if switcher_target.is_some() {
+                SelectionSource::Switcher
+            } else {
+                SelectionSource::RestoredFloat
+            };
+            self.perform_reconciliation(event.window(), target, source)?;
             self.forget_minimized_window(event.hwnd());
             reconciled_focus = true;
         }
@@ -818,7 +847,11 @@ impl WindowManager {
                 // authoritative; uncloak and show can arrive on their own.
                 return Ok(());
             }
-            self.perform_reconciliation(window, (monitor_idx, workspace_idx), false)?;
+            self.perform_reconciliation(
+                window,
+                (monitor_idx, workspace_idx),
+                SelectionSource::Background,
+            )?;
             reconciled_focus = true;
         }
 
@@ -1073,7 +1106,11 @@ impl WindowManager {
                         needs_reconciliation = self.needs_reconciliation(window)?;
 
                         if let Some((m_idx, ws_idx)) = needs_reconciliation {
-                            self.perform_reconciliation(window, (m_idx, ws_idx), false)?;
+                            self.perform_reconciliation(
+                                window,
+                                (m_idx, ws_idx),
+                                SelectionSource::Background,
+                            )?;
 
                             // Since there was a reconciliation after an `alt-tab`, that means this
                             // window is already handled by komorebi so we shouldn't proceed with
@@ -1642,8 +1679,9 @@ impl WindowManager {
         &mut self,
         window: Window,
         reconciliation_pair: (usize, usize),
-        shell_selection: bool,
+        source: SelectionSource,
     ) -> color_eyre::Result<()> {
+        let shell_selection = source != SelectionSource::Background;
         let (m_idx, ws_idx) = reconciliation_pair;
 
         // Ownership can change between an event being queued and reconciliation.
@@ -1665,7 +1703,11 @@ impl WindowManager {
         }
         self.focus_monitor(m_idx)?;
         if changed_workspace {
-            self.park_scratchpad(false)?;
+            if source == SelectionSource::Switcher {
+                self.carry_pad_to(m_idx, ws_idx);
+            } else {
+                self.park_scratchpad(false)?;
+            }
         }
         let mouse_follows_focus = self.mouse_follows_focus;
         let offset = self.work_area_offset;

@@ -87,32 +87,37 @@ ResolveEdge(job, activating) {
 
 ; Verify the live layout once, only on a flush horizontal edge.
 IsScrolling() {
+    return DeskQuery("FocusedWorkspaceLayout") = "Scrolling"
+}
+
+; A failed query must be distinguishable from workspace index zero.
+DeskQuery(field) {
     path := EnvGet("LOCALAPPDATA") "\komorebi\komorebi.sock"
     if StrPut(path, "UTF-8") > 108
-        return false
+        return ""
     static winsock := Buffer(512, 0)
     static ready := DllCall("Ws2_32\WSAStartup", "ushort", 0x202, "ptr", winsock) = 0
     if !ready
-        return false
+        return ""
     s := DllCall("Ws2_32\socket", "int",1, "int",1, "int",0, "ptr")
     if s = -1
-        return false
+        return ""
     try {
         addr := Buffer(110, 0)
         NumPut("ushort",1,addr)
         StrPut(path, addr.Ptr + 2, 108, "UTF-8")
         if DllCall("Ws2_32\connect", "ptr",s, "ptr",addr, "int",110)
-            return false
+            return ""
         if DllCall("Ws2_32\setsockopt", "ptr",s, "int",0xffff, "int",0x1006, "int*",45, "int",4)
-            return false
-        q := '{"type":"Query","content":"FocusedWorkspaceLayout"}' . chr(10)
+            return ""
+        q := '{"type":"Query","content":"' field '"}' . chr(10)
         data := Buffer(128, 0)
         n := StrPut(q, data, "UTF-8")-1
         if DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") != n
-            return false
+            return ""
         DllCall("Ws2_32\shutdown","ptr",s,"int",1)
         count := DllCall("Ws2_32\recv", "ptr",s, "ptr",data, "int",127, "int",0, "int")
-        return count>0 && Trim(StrGet(data,count,"UTF-8"), " " chr(10) chr(13)) = "Scrolling"
+        return count>0 ? Trim(StrGet(data,count,"UTF-8"), " " chr(10) chr(13)) : ""
     } finally {
         DllCall("Ws2_32\closesocket","ptr",s)
     }
@@ -171,39 +176,123 @@ CanResize() {
 }
 #HotIf
 
-; Copilot on this keyboard sends LWin + LShift + F23.
-; No ordinary keys are bound outside that chord. Release dispatches a tap
-; only if the chord has not already consumed a command.
-class PadKey {
-    static down := false
-    static used := false
-    static held := Map()
-    static begin() {
-        if !this.down {
-            this.down := true
-            this.used := false
-            this.held.Clear()
+; Only Alt+Z creates a return slot. Focus transfers during minimization
+; do not replace it. Keep at most one live slot per monitor/workspace.
+class MinimizePair {
+    static slots := Map()
+    static desk() {
+        m := DeskQuery("FocusedMonitorIndex")
+        w := DeskQuery("FocusedWorkspaceIndex")
+        return IsInteger(m) && IsInteger(w) ? m ":" w : ""
+    }
+    static identity(h) {
+        pid := 0
+        tid := DllCall("GetWindowThreadProcessId","ptr",h,"uint*",&pid,"uint")
+        return tid && pid ? pid ":" tid : ""
+    }
+    static pick(key, slot, owner, minimized) {
+        if key = ""
+            return "skip"
+        if !slot || owner = "" || owner != slot.owner
+            return "minimize"
+        if minimized
+            return "restore"
+        ; A fast second press can arrive before SW_MINIMIZE is visible.
+        return A_TickCount-slot.at < 250 ? "skip" : "minimize"
+    }
+    static toggle() {
+        current := WinExist("A")
+        key := this.desk()
+        if key = ""
+            return
+        slot := this.slots.Get(key, 0)
+        op := this.pick(key, slot, slot ? this.identity(slot.h) : "",
+            slot && DllCall("IsIconic","ptr",slot.h))
+        if op = "skip"
+            return
+        if op = "restore" {
+            h := slot.h
+            cloaked := 0
+            if DllCall("dwmapi\DwmGetWindowAttribute","ptr",h,"uint",14,"uint*",&cloaked,"uint",4)
+                return
+            if cloaked {
+                ; Only Komorebi may unpark a hidden Scratchpad member.
+                PadDispatch(h)
+            } else {
+                ; SW_RESTORE preserves a previously maximized window.
+                if !DllCall("ShowWindowAsync","ptr",h,"int",9)
+                    return
+                WinActivate "ahk_id " h
+            }
+            this.slots.Delete(key)
+            return
         }
-    }
-    static press(action) {
-        if !this.down || this.held.Has(action)
-            return false
-        this.held[action] := true
-        this.used := true
-        return true
-    }
-    static release(action) {
-        if this.held.Has(action)
-            this.held.Delete(action)
-    }
-    static finish() {
-        tap := this.down && !this.used
-        this.down := false
-        this.used := false
-        this.held.Clear()
-        return tap
+        if slot
+            this.slots.Delete(key)
+        if !current || current != WinExist("A") || DllCall("IsIconic","ptr",current)
+            return
+        win := "ahk_id " current
+        if WinGetClass(win) ~= "^(Progman|WorkerW|Shell_(Secondary)?TrayWnd|MultitaskingViewFrame|XamlExplorerHostIslandWindow)$"
+            return
+        owner := this.identity(current)
+        if owner != "" && current = WinExist("A") && DllCall("ShowWindowAsync","ptr",current,"int",6)
+            this.slots[key] := {h:current, owner:owner, at:A_TickCount}
     }
 }
+
+#HotIf DesktopReady()
+!z:: {
+    try MinimizePair.toggle()
+    KeyWait "z"
+}
+#HotIf
+
+; Pass the real modifier through to the shell. Only mask Start on a bare
+; left Win press. Watch for a chord only until the first other down event
+; or timeout. L0 collects no text; key history stays disabled.
+class LeftWinTap {
+    static guard := 0
+    static start() {
+        this.cancel()
+        watch := InputHook("V L0 I T0.55")
+        watch.KeyOpt("{All}", "E")
+        this.guard := watch
+        watch.Start()
+    }
+    static cancel() {
+        this.finish()
+    }
+    static finish() {
+        watch := this.guard
+        this.guard := 0
+        if !watch
+            return false
+        alone := watch.InProgress
+        watch.Stop()
+        return alone
+    }
+}
+
+#HotIf DesktopReady()
+~LWin:: {
+    if !GetKeyState("LWin", "P")
+        return
+    LeftWinTap.start()
+    Send "{Blind}{vkE8}"
+}
+#HotIf LeftWinTap.guard
+~*LWin Up:: {
+    if LeftWinTap.finish()
+        PadDispatch("recent")
+}
+~*LButton::LeftWinTap.cancel()
+~*RButton::LeftWinTap.cancel()
+~*MButton::LeftWinTap.cancel()
+~*XButton1::LeftWinTap.cancel()
+~*XButton2::LeftWinTap.cancel()
+~*WheelUp::LeftWinTap.cancel()
+~*WheelDown::LeftWinTap.cancel()
+#HotIf
 
 PadDispatch(action) {
     static cli := A_ScriptDir "\bin\komorebi-window-action.exe"
@@ -217,33 +306,17 @@ PadDispatch(action) {
     }
     try Run('"' cli '" scratchpad ' action,, "Hide")
 }
-PadPress(action) {
-    if PadKey.press(action)
-        PadDispatch(action)
-}
-PadClear() {
-    if !GetKeyState("F23","P")
-        PadKey.finish()
+
+; Consume the chord before dispatch so releasing Win cannot toggle it again.
+; KeyWait rejects auto-repeat but allows repeated taps while holding Win.
+PadChord(action, key) {
+    LeftWinTap.cancel()
+    PadDispatch(action)
+    KeyWait key
 }
 
-#HotIf GetKeyState("LWin","P") && GetKeyState("LShift","P") && DesktopReady()
-*F23:: {
-    PadKey.begin()
-    SetTimer PadClear, -8000
-}
-#HotIf PadKey.down
-*F23 Up:: {
-    SetTimer PadClear, 0
-    if PadKey.finish()
-        PadDispatch("recent")
-}
-#HotIf PadKey.down && GetKeyState("F23","P")
-*SC00D::PadPress("add")
-*SC00D Up::PadKey.release("add")
-*SC00C::PadPress("remove")
-*SC00C Up::PadKey.release("remove")
-*Space::PadPress("all")
-*Space Up::PadKey.release("all")
-*Backspace::PadPress("next")
-*Backspace Up::PadKey.release("next")
+#HotIf DesktopReady()
+$#SC029::PadChord("next", "SC029")
+$#1::PadChord("add", "1")
+$#2::PadChord("remove", "2")
 #HotIf

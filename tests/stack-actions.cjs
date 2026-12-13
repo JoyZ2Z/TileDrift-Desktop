@@ -83,9 +83,11 @@ assert.deepEqual(minimizedSlots([make(1),make(2,true),make(3)],false).map(b=>b.k
 assert.deepEqual(layout([4,9],{},new Set([9]),new Set(),4,10,26).rules,[-1,33]);
 assert.deepEqual(layout([4,8,9],{},new Set([9]),new Set([8]),4,10,26).rules,[33,73]);
 const hotkeys=fs.readFileSync(require("node:path").join(__dirname,"../runtime/AltResize.ahk"),"utf8");
-assert.match(hotkeys,/\*Backspace::PadPress\("next"\)/);
-assert.match(hotkeys,/\*Backspace Up::PadKey.release\("next"\)/);
-assert.doesNotMatch(hotkeys,/\*(Left|Right|Delete)::PadPress/);
+assert.deepEqual(Array.from(hotkeys.matchAll(/^\$#(\w+)::PadChord\("(\w+)", "(\w+)"\)/gm), m => m.slice(1)), [
+    ["SC029","next","SC029"], ["1","add","1"], ["2","remove","2"]
+]);
+assert.match(hotkeys,/PadChord\(action, key\) \{\s+LeftWinTap\.cancel\(\)\s+PadDispatch\(action\)\s+KeyWait key/);
+assert.doesNotMatch(hotkeys,/F23|PadKey|PadPress|PadClear|\*Backspace::|#Space::/i);
 console.log("Scratchpad focus, hotkeys, stable geometry and tile order passed");
 
 assert.ok(task.includes('property int sectionSpacing: 5'));

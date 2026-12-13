@@ -29,6 +29,8 @@ cd komorebi-yasb-desktop
 | 左右查看 Scrolling 列 | 三指横滑或 Alt+Ctrl+方向键 |
 | 上下切换工作区 | 三指纵滑，或 Alt+数字键直达 |
 | 聚焦相邻窗口 | Alt+W/A/S/D |
+| 最小化当前窗口，再按还原刚才收起的窗口 | Alt+Z |
+| 只最小化当前窗口 | Alt+M |
 | 移动窗口或 Scrolling 列 | Alt+Shift+W/A/S/D |
 | 切换并记住应用的平铺或浮动 | Alt+T |
 | 临时切换平铺或浮动 | Alt+Shift+T |
@@ -43,15 +45,16 @@ cd komorebi-yasb-desktop
 
 普通浮窗属于所在工作区。点击平铺窗口可以把输入焦点交给它，浮窗仍叠在平铺窗口上面。切区时普通浮窗随原工作区隐藏，切回后恢复。全屏、最大化和 Monocle 优先。Komorebi 为当前工作区的可见浮窗临时开启 Windows 置顶。收起、跨区隐藏、转为平铺或正常退出时，会解除自己添加的置顶，保留应用原有的置顶设置。异常退出后，下次启动会尝试清理残留标记。
 
-Scratchpad 只收你主动加入的窗口。比如先聚焦微信，按 Copilot + = 收起微信。切到另一个工作区，单按 Copilot 叫出微信，再按一次收起。组合键时按住 Copilot，再按对应的第二个键。等号键不需要额外按 Shift。
+Scratchpad 只收你主动加入的窗口。比如先聚焦微信，按 Win+1 收起微信。切到另一个工作区，单按左 Win 叫出微信，再按一次收起。
 
 | 按键 | 作用 |
 | --- | --- |
-| Copilot | 全部隐藏时叫出最近使用的一个，有显示的成员时收起 |
-| Copilot + = | 把当前受管理的主窗口加入并收起 |
-| Copilot + - | 移出当前显示且聚焦的成员，留在当前工作区，尽量恢复加入前的平铺或浮动模式 |
-| Copilot + 空格 | 全部显示，再按全部收起 |
-| Copilot + Backspace | 按加入顺序循环到下一个，末尾回到第一个。按住 Copilot 可反复点按 Backspace，每次只显示一个 |
+| 单按左 Win | 全部隐藏时叫出最近使用的一个，有显示的成员时收起 |
+| Win+· | 按住 Win，点按 Esc 下方、数字 1 左边的键，循环到下一个成员，每次只显示一个 |
+| Win+1 | 把当前受管理的主窗口加入并收起 |
+| Win+2 | 移出当前显示且聚焦的成员，留在当前工作区，尽量恢复加入前的平铺或浮动模式 |
+
+轮换键按实体键位置识别。Win+1 和 Win+2 使用主键盘数字行，会替代系统启动任务栏前两个应用的快捷键。Win+Esc 和 Win+空格保留系统功能。
 
 顶栏中间按窗口类型分区，只显示非空分区。最小化时图标变淡，点击图标可以还原。
 
@@ -59,7 +62,9 @@ Scratchpad 只收你主动加入的窗口。比如先聚焦微信，按 Copilot 
 | --- | --- | --- |
 | 左侧 | 平铺 | 跟随 Komorebi 的布局顺序。VST 的主窗排第一，右侧从上到下排列。交换窗口时图标跟着换位，单纯切焦点不会重排。 |
 | 中间 | 普通浮窗 | 用小方角标标识。最小化后仍在这一组，切到其他工作区时不显示。 |
-| 右侧青框 | Scratchpad | 可以跨工作区召唤，只有当前焦点成员高亮。点击图标可以单独叫出或收起。切区时收起，取消切区手势则留在原区。 |
+| 右侧青框 | Scratchpad | 可以跨工作区召唤，只有当前焦点成员高亮。点击图标可以单独叫出或收起。通过 Alt+Tab 切区时保留已展开的成员。三指纵滑、Alt+数字等普通切区操作仍会收起，取消手势则留在原区。 |
+
+收起的 Scratchpad 窗口在顶栏保留图标，从 Windows 原生 Alt+Tab 列表隐藏。展开后它可以参与 Alt+Tab。切到平铺窗口时，键盘焦点交给所选窗口，Scratchpad 仍保持置顶，单按左 Win 即可收起。应用自身的全屏、最大化和 Monocle 仍优先。若应用拒绝隐藏，管理器保留 Cloak 并记录警告，此时系统切换器可能仍显示它。
 
 平铺窗口最小化后，图标留在原工作区的平铺组，切走再回来仍保留位置。例如 VST 中依次有 A、B、C，最小化主窗 A 后，B 暂时占据主位。还原 A 后，A 回到主位，B、C 回到右侧。若期间关闭或移动了其他窗口，程序会根据仍存在的相邻窗口确定插入位置。
 
@@ -67,7 +72,11 @@ Scratchpad 只收你主动加入的窗口。比如先聚焦微信，按 Copilot 
 
 Scratchpad 成员按窗口登记，同一应用的其他窗口不会自动加入。独立的对话框、未托管窗口、最大化窗口和 Monocle 暂不接收。正常退出 Komorebi 会解除隐藏，重启后清空成员。窗口关闭后，重新打开应用需要再次加入。对已召出的成员按 Alt + T 或 Alt + Shift + T 转为平铺，也会将它移出 Scratchpad。前者会记住应用偏好，后者只改本次。
 
-本机 Copilot 发出左 Win + 左 Shift + F23。快捷键和 Alt + 左键调宽共用 [AltResize.ahk](runtime/AltResize.ahk)，启动器依次查找 `%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe` 和 `%LOCALAPPDATA%\Programs\AutoHotkey\v2\AutoHotkey64.exe`。移植时需另行安装该依赖，其他键盘可能发送不同键码。缺少脚本或解释器时，启动器会跳过这些快捷键并记录原因，其他桌面功能继续启动。
+Alt+Z 按显示器和工作区分别记住一个窗口，不设还原时限。切到另一个工作区时不会带走它。手动还原或关闭后，下一次 Alt+Z 作用于当前窗口。按住 Z 不会连续最小化。重启快捷键脚本会清空记忆。
+
+启用桌面快捷键时，短按左 Win 在松开时切换 Scratchpad。要打开开始菜单，请用 Ctrl+Esc 或右 Win。其他未绑定的 Win 组合键沿用系统行为。长按超过 550 毫秒会取消本次单按。
+
+这些快捷键和 Alt + 左键调宽共用 [AltResize.ahk](runtime/AltResize.ahk)，启动器依次查找 `%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe` 和 `%LOCALAPPDATA%\Programs\AutoHotkey\v2\AutoHotkey64.exe`。移植时需另行安装该依赖。缺少脚本或解释器时，启动器会跳过这些快捷键并记录原因，其他桌面功能继续启动。
 
 ## 检查与恢复
 
@@ -92,5 +101,5 @@ Scratchpad 成员按窗口登记，同一应用的其他窗口不会自动加入
 - 标准布局使用 runtime/bin 和 profiles。旧版分目录桌面可以用同一份 KomorebiStartup.cs 加编译选项 /define:LEGACY_LAYOUT，沿用其原有任务、工具路径和恢复脚本。普通安装不要启用该选项。
 - 便携版程序可传入 -OneCommanderExe、-CodexExe 和 -LxMusicExe。未识别的可选应用会给出警告。Alt+T 使用配置旁的 save-komorebi-window-modes.ps1 批量保存，Alt+Shift+T 仍然是临时切换。
 - 安装及恢复会先检查必要文件。正常启动后检查进程、管理器状态、手势桥及 YASB 首个有效监视器快照。-NoStart 只配置，延后运行验证。-PrepareOnly 可在新目录预览配置，不会注册登录任务。
-- 在仓库根目录运行 Python 3.15 的 `python -I -B tests/test_feed.py` 和 Node.js 的 `node tests/stack-actions.cjs` 可离线回放状态及模拟焦点切换。安装 PyQt6 后可用 `python -I -B tests/test_taskbar_transition.py` 离屏检查工作区过渡及分区顺序。用 AutoHotkey v2 运行 `tests/Test-AltResize.ahk` 可验证调宽区域与 Copilot 组合键状态。用 PowerShell 7 运行 `./tests/Test-Portable.ps1 -Root <隔离目录>` 可检查已准备的配置及缺件拦截，成品目录加 `-Built`。
+- 在仓库根目录运行 Python 3.15 的 `python -I -B tests/test_feed.py` 和 Node.js 的 `node tests/stack-actions.cjs` 可离线回放状态及模拟焦点切换。安装 PyQt6 后可用 `python -I -B tests/test_taskbar_transition.py` 离屏检查工作区过渡及分区顺序。用 AutoHotkey v2 运行 `tests/Test-AltResize.ahk` 可验证调宽区域、Alt+Z 和左 Win 单按状态。用 PowerShell 7 运行 `./tests/Test-Portable.ps1 -Root <隔离目录>` 可检查已准备的配置及缺件拦截，成品目录加 `-Built`。
 - Rust 源码在 vendor/komorebi，使用 Rust 1.96 MSVC 和 Cargo.lock。窗口管理集成测试可能操作桌面，应在专用 Windows 测试会话中执行。发布前验证普通切焦点、快速三指往返、取消、跨区 Alt+Tab、单列拆分、Stack、全屏恢复及 YASB 断开重连。

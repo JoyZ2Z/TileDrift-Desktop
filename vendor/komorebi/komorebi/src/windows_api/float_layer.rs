@@ -12,8 +12,14 @@ use windows_core::{BOOL, PCWSTR, w};
 
 const MARK: PCWSTR = w!("KomoDesk.ManagedFloat.v1");
 
+const PARK: PCWSTR = w!("KomoDesk.ParkedFloat.v1");
+
 fn marked(h: isize) -> bool {
-    let owner = unsafe { GetPropW(HWND(h as *mut _), MARK) }.0 as usize;
+    tagged(h, MARK)
+}
+
+fn tagged(h: isize, key: PCWSTR) -> bool {
+    let owner = unsafe { GetPropW(HWND(h as *mut _), key) }.0 as usize;
     owner != 0 && owner == WindowsApi::window_thread_process_id(h).0 as usize
 }
 
@@ -47,9 +53,78 @@ fn release(h: isize) -> bool {
     true
 }
 
+// Cloaking alone leaves a shell view eligible for Alt+Tab. Hide the real
+// HWND only for parked members, without changing its styles, owner or Z order.
+// Tag before hiding so a replacement daemon can undo an interrupted park.
+pub(crate) fn parked_by_us(h: isize) -> bool {
+    tagged(h, PARK)
+}
+
+fn set_visible(h: isize, visible: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsHungAppWindow, SWP_HIDEWINDOW, SWP_SHOWWINDOW,
+    };
+    if WindowsApi::is_window_visible(h) == visible {
+        return true;
+    }
+    let hwnd = HWND(h as *mut _);
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return false;
+    }
+    let flags = SetWindowPosition::NO_ACTIVATE
+        | SetWindowPosition::NO_MOVE
+        | SetWindowPosition::NO_SIZE
+        | SetWindowPosition::NO_Z_ORDER
+        | SetWindowPosition::NO_OWNER_Z_ORDER
+        | SetWindowPosition::NO_SEND_CHANGING;
+    let op = if visible {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_HIDEWINDOW
+    };
+    WindowsApi::set_window_pos(hwnd, &Rect::default(), HWND::default(), flags.bits() | op.0).is_ok()
+        && WindowsApi::is_window_visible(h) == visible
+}
+
+pub(crate) fn exclude_parked(h: isize) -> bool {
+    let hwnd = HWND(h as *mut _);
+    if !parked_by_us(h) {
+        let pid = WindowsApi::window_thread_process_id(h).0;
+        if pid == 0
+            || !WindowsApi::is_window_visible(h)
+            || unsafe { SetPropW(hwnd, PARK, Some(HANDLE(pid as usize as *mut _))) }.is_err()
+        {
+            return false;
+        }
+    }
+    if set_visible(h, false) {
+        return true;
+    }
+    if WindowsApi::is_window_visible(h) {
+        unsafe {
+            let _ = RemovePropW(hwnd, PARK);
+        }
+    }
+    false
+}
+
+pub(crate) fn reveal_parked(h: isize) -> bool {
+    if !parked_by_us(h) {
+        return true;
+    }
+    if !set_visible(h, true) {
+        return false;
+    }
+    unsafe {
+        let _ = RemovePropW(HWND(h as *mut _), PARK);
+    }
+    true
+}
+
 pub(crate) fn recover() {
     extern "system" fn clean(hwnd: HWND, _: LPARAM) -> BOOL {
         release(hwnd.0 as isize);
+        reveal_parked(hwnd.0 as isize);
         BOOL(1)
     }
     // One sweep on daemon startup only, including hidden windows after a crash.

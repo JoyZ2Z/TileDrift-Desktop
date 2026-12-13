@@ -23,15 +23,33 @@ for i, expected in [4,3,5,1,0,2,7,6,8] {
 AssertEdge(Managed(42,"[10,42,134]"))
 AssertEdge(!Managed(42,"[10,421,134]"))
 AssertEdge(!ResizeSide(-1,10,500,400))
-Loop 200 {
-    PadKey.begin()
-    AssertEdge(PadKey.press("next"))
-    AssertEdge(!PadKey.press("next"))
-    PadKey.release("next")
-    AssertEdge(PadKey.press("next"))
-    AssertEdge(!PadKey.finish())
-    PadKey.begin()
-    AssertEdge(PadKey.finish())
+slot := {h:123, owner:"123:456",at:A_TickCount-500}
+AssertEdge(MinimizePair.pick("", slot,"123:456",true) = "skip")
+AssertEdge(MinimizePair.pick("0:0", 0,"",false) = "minimize")
+AssertEdge(MinimizePair.pick("0:0", slot,"123:456",true) = "restore")
+AssertEdge(MinimizePair.pick("0:0", slot,"123:456",false) = "minimize")
+AssertEdge(MinimizePair.pick("0:0", slot,"999:456",true) = "minimize")
+AssertEdge(MinimizePair.pick("0:0", slot,"",false) = "minimize")
+slot.at := A_TickCount
+AssertEdge(MinimizePair.pick("0:0", slot,"123:456",false) = "skip")
+AssertEdge(MinimizePair.pick("0:0", slot,"123:456",true) = "restore")
+; Exercise the tap guard without dispatching commands or sending desktop keys.
+AssertEdge(!LeftWinTap.finish())
+LeftWinTap.start()
+AssertEdge(LeftWinTap.finish())
+AssertEdge(!LeftWinTap.finish())
+LeftWinTap.start()
+LeftWinTap.cancel()
+AssertEdge(!LeftWinTap.finish())
+LeftWinTap.start()
+Sleep 650
+AssertEdge(!LeftWinTap.finish())
+Loop 12 {
+    LeftWinTap.start()
+    LeftWinTap.cancel()
+    AssertEdge(!LeftWinTap.finish())
+    LeftWinTap.start()
+    AssertEdge(LeftWinTap.finish())
 }
 FileAppend("Passed " count " checks, scrolling=" IsScrolling(), "*")
 ExitApp 0

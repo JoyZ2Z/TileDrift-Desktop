@@ -214,6 +214,18 @@ impl WindowManager {
             return self.pan_gesture(gesture);
         }
 
+        // Explorer can end a switch without a matching SWITCHEND. Do not
+        // let that stale flag block the user's explicit Win tap indefinitely.
+        if self.switcher_active
+            && matches!(
+                message,
+                SocketMessage::ToggleScratchpad(crate::core::ScratchpadAction::Recent)
+            )
+            && !WindowsApi::alt_is_down()
+        {
+            self.switcher_active = false;
+        }
+
         // A delayed request from the bar must never interrupt a gesture or switcher.
         if matches!(
             message,
