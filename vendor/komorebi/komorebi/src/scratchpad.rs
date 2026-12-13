@@ -231,6 +231,44 @@ fn detach_float(ws: &mut Workspace, h: isize) {
     }
 }
 
+// Membership changes never park, center or reactivate the foreground HWND.
+// None means the window no longer belongs to this workspace. Only a change
+// to the tiled set requires a layout pass.
+fn attach_visible(ws: &mut Workspace, h: isize) -> color_eyre::Result<Option<bool>> {
+    let tiled = ws.container_idx_for_window(h).is_some();
+    if tiled {
+        ws.focus_container_by_window(h)?;
+        ws.remember_tile_position(h);
+        ws.new_floating_window()?;
+    }
+    let Some(idx) = ws.floating_windows().iter().position(|w| w.hwnd == h) else {
+        return Ok(None);
+    };
+    ws.floating_windows.focus(idx);
+    ws.layer = WorkspaceLayer::Floating;
+    Ok(Some(tiled))
+}
+
+fn release_visible(ws: &mut Workspace, h: isize, tiled: bool) -> color_eyre::Result<Option<bool>> {
+    let Some(idx) = ws.floating_windows().iter().position(|w| w.hwnd == h) else {
+        return Ok(None);
+    };
+    if !tiled || !ws.tile {
+        ws.floating_windows.focus(idx);
+        ws.layer = WorkspaceLayer::Floating;
+        return Ok(Some(false));
+    }
+    let Some(w) = ws.floating_windows_mut().remove(idx) else {
+        return Ok(None);
+    };
+    if !ws.restore_minimized_tile(w) {
+        ws.new_container_for_window(w);
+    }
+    ws.layer = WorkspaceLayer::Tiling;
+    ws.focus_container_by_window(h)?;
+    Ok(Some(true))
+}
+
 impl WindowManager {
     // Startup enumeration precedes the first live Show. Reconcile only
     // visible, single-window slots after restoring the same-session dump.
@@ -460,45 +498,15 @@ impl WindowManager {
         {
             return Ok(());
         }
-        let ws = self.focused_workspace_mut()?;
-        let tiled = ws.container_idx_for_window(h).is_some();
-        if ws.monocle_container.is_some()
-            || ws.maximized_window.is_some()
-            || (!tiled && !ws.floating_windows().iter().any(|w| w.hwnd == h))
-        {
+        let Some(tiled) = attach_visible(self.focused_workspace_mut()?, h)? else {
             return Ok(());
-        }
-        if tiled {
-            ws.focus_container_by_window(h)?;
-            if ws.is_scrolling() {
-                ws.remember_tile_position(h);
-            }
-            ws.new_floating_window()?;
-        }
+        };
         self.scratchpad.register(h, pid, tiled);
-        self.hide_pad_member(h)?;
-        if !self.scratchpad.parked(h) {
-            // A failed first park must not convert a tile into a permanent float.
-            if tiled {
-                self.release_pad(h)?;
-            } else {
-                self.scratchpad.forget(h);
-            }
-            return Ok(());
-        }
         if tiled {
-            // Position once while cloaked. A sole tile would otherwise cover the
-            // entire workspace on recall. Leave existing floats and later resizes alone.
-            let placement = self.window_management_behaviour.floating_layer_placement;
-            if placement.should_center()
-                && let Ok(area) = self.focused_monitor_work_area()
-            {
-                let _place = crate::live_resize::InPlace::new();
-                let _ = Window::from(h).center(&area, placement.should_resize());
-            }
             self.update_focused_workspace(false, false)?;
         }
-        self.focus_below_pad()
+        self.sync_float_layer();
+        Ok(())
     }
 
     fn release_pad(&mut self, h: isize) -> color_eyre::Result<()> {
@@ -508,23 +516,14 @@ impl WindowManager {
         if e.hidden || !e.live() || WindowsApi::foreground_window().ok() != Some(h) {
             return Ok(());
         }
-        let ws = self.focused_workspace_mut()?;
-        let Some(idx) = ws.floating_windows().iter().position(|w| w.hwnd == h) else {
+        let Some(retiled) = release_visible(self.focused_workspace_mut()?, h, e.tiled)? else {
             return Ok(());
         };
-        if e.tiled && ws.tile && ws.monocle_container.is_none() && ws.maximized_window.is_none() {
-            let Some(w) = ws.floating_windows_mut().remove(idx) else {
-                return Ok(());
-            };
-            if !ws.is_scrolling() || !ws.restore_minimized_tile(w) {
-                ws.new_container_for_window(w);
-            }
-            ws.layer = WorkspaceLayer::Tiling;
-            ws.focus_container_by_window(h)?;
-        }
         self.scratchpad.manual_remove(h);
         self.forget_minimized_window(h);
-        self.update_focused_workspace(false, false)?;
+        if retiled {
+            self.update_focused_workspace(false, false)?;
+        }
         self.sync_float_layer();
         Ok(())
     }
@@ -629,6 +628,53 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_float_keeps_its_slot_and_focus_on_membership_changes() {
+        let mut ws = Workspace::default();
+        let mut pad = Scratchpad::default();
+        for h in [-1, -2] {
+            ws.floating_windows_mut().push_back(Window::from(h));
+        }
+        assert_eq!(attach_visible(&mut ws, -2).unwrap(), Some(false));
+        pad.register(-2, 1, false);
+        assert!(!pad.parked(-2));
+        assert_eq!(pad.desired(Action::Recent), Some(vec![]));
+        assert_eq!(ws.focused_floating_window().unwrap().hwnd, -2);
+        assert_eq!(release_visible(&mut ws, -2, false).unwrap(), Some(false));
+        pad.manual_remove(-2);
+        assert_eq!(ws.layer, WorkspaceLayer::Floating);
+        assert_eq!(ws.focused_floating_window().unwrap().hwnd, -2);
+        assert_eq!(ws.floating_windows()[0].hwnd, -1);
+        assert_eq!(ws.floating_windows().len(), 2);
+        assert_eq!(attach_visible(&mut ws, -3).unwrap(), None);
+        assert_eq!(release_visible(&mut ws, -3, true).unwrap(), None);
+    }
+
+    #[test]
+    fn visible_tile_roundtrip_preserves_order_and_focus() {
+        let mut ws = Workspace::default();
+        ws.tile = true;
+        for h in [-1, -2, -3] {
+            ws.new_container_for_window(Window::from(h));
+        }
+        let before = ws.container_idx_for_window(-2);
+        assert_eq!(attach_visible(&mut ws, -2).unwrap(), Some(true));
+        assert_eq!(ws.focused_floating_window().unwrap().hwnd, -2);
+        assert_eq!(ws.containers().len(), 2);
+        assert_eq!(release_visible(&mut ws, -2, true).unwrap(), Some(true));
+        assert_eq!(ws.container_idx_for_window(-2), before);
+        assert_eq!(
+            ws.focused_container()
+                .unwrap()
+                .focused_window()
+                .unwrap()
+                .hwnd,
+            -2
+        );
+        assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+        assert!(ws.floating_windows().is_empty());
+    }
+
     #[test]
     fn auto_members_open_visible_and_explicit_removal_wins() {
         let mut pad = Scratchpad::default();

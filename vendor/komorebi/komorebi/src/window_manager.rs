@@ -1210,8 +1210,11 @@ impl WindowManager {
             } else {
                 let desktop_window = Window::from(WindowsApi::desktop_window()?);
 
-                let rect = self.focused_monitor_size()?;
-                WindowsApi::center_cursor_in_rect(&rect)?;
+                // Empty or temporarily detached container: honour the same
+                // cursor policy as the regular window focus path.
+                if trigger_focus && self.mouse_follows_focus {
+                    WindowsApi::center_cursor_in_rect(&self.focused_monitor_size()?)?;
+                }
 
                 match WindowsApi::raise_and_focus_window(desktop_window.hwnd) {
                     Ok(()) => {}

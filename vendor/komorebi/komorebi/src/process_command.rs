@@ -423,8 +423,12 @@ impl WindowManager {
             SocketMessage::ForceFocus => {
                 let focused_window = self.focused_window()?;
                 let focused_window_rect = WindowsApi::window_rect(focused_window.hwnd)?;
-                WindowsApi::center_cursor_in_rect(&focused_window_rect)?;
-                WindowsApi::left_click();
+                if !focused_window.is_miminized()
+                    && focused_window.is_cloaked().is_ok_and(|v| !v)
+                    && WindowsApi::center_cursor_in_rect(&focused_window_rect)?
+                {
+                    WindowsApi::left_click();
+                }
             }
             SocketMessage::Close => {
                 Window::from(WindowsApi::foreground_window()?).close()?;

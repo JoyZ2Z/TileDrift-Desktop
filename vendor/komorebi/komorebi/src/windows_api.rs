@@ -1161,8 +1161,32 @@ impl WindowsApi {
         Self::window_from_point(Self::cursor_pos()?)
     }
 
-    pub fn center_cursor_in_rect(rect: &Rect) -> eyre::Result<()> {
-        Self::set_cursor_pos(rect.left + (rect.right / 2), rect.top + (rect.bottom / 2))
+    fn cursor_target(rect: &Rect) -> Option<POINT> {
+        if rect.right <= 1 || rect.bottom <= 1 {
+            return None;
+        }
+        Some(POINT {
+            x: rect.left.checked_add(rect.right / 2)?,
+            y: rect.top.checked_add(rect.bottom / 2)?,
+        })
+    }
+
+    pub fn center_cursor_in_rect(rect: &Rect) -> eyre::Result<bool> {
+        use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
+        let Some(point) = Self::cursor_target(rect) else {
+            return Ok(false);
+        };
+        // Do not let USER32 clamp a minimized or offscreen target to a
+        // desktop corner. Valid negative coordinates on other monitors work.
+        // SAFETY: MonitorFromPoint takes only a point by value and flags.
+        if unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }
+            .0
+            .is_null()
+        {
+            return Ok(false);
+        }
+        Self::set_cursor_pos(point.x, point.y)?;
+        Ok(Self::cursor_pos().is_ok_and(|p| p.x == point.x && p.y == point.y))
     }
 
     pub fn window_thread_process_id(hwnd: isize) -> (u32, u32) {
@@ -1849,6 +1873,33 @@ impl WindowsApi {
 mod scrolling_handoff_tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    #[test]
+    fn cursor_targets_reject_empty_or_overflowing_frames_without_warping() {
+        assert!(WindowsApi::cursor_target(&Rect::default()).is_none());
+        let second = Rect {
+            left: -1920,
+            top: -240,
+            right: 1920,
+            bottom: 1080,
+        };
+        let point = WindowsApi::cursor_target(&second).unwrap();
+        assert_eq!((point.x, point.y), (-960, 300));
+        assert!(
+            WindowsApi::cursor_target(&Rect {
+                left: i32::MAX,
+                ..second
+            })
+            .is_none()
+        );
+        assert!(
+            WindowsApi::cursor_target(&Rect {
+                bottom: -1,
+                ..second
+            })
+            .is_none()
+        );
+    }
 
     struct HiddenPane(HWND);
 
