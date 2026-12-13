@@ -37,6 +37,7 @@
       }
     ]
   ],
+  "hide_floats_on_alt_tab": true,
   "scratchpad_rules": [
     [
       {"kind":"Exe","id":"Weixin.exe","matching_strategy":"Equals"},

@@ -42,6 +42,7 @@ use lazy_static::lazy_static;
 use monitor_reconciliator::MonitorNotification;
 use std::collections::HashMap;
 
+mod alt_tab;
 mod scratchpad;
 mod focus_recovery;
 mod native_fullscreen;

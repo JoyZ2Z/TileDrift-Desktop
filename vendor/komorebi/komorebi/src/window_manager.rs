@@ -108,6 +108,8 @@ pub struct WindowManager {
     pub(crate) workspace_pan: Option<crate::workspace_pan::WorkspacePan>,
     pub(crate) workspace_pan_token: u64,
     pub(crate) switcher_active: bool,
+    pub(crate) last_app_foreground: Option<isize>,
+    pub(crate) hide_floats_on_alt_tab: bool,
     pub(crate) float_layer: crate::windows_api::float_layer::FloatLayer,
     pub(crate) scratchpad: crate::scratchpad::Scratchpad,
 }
@@ -194,6 +196,8 @@ impl WindowManager {
             workspace_pan: None,
             workspace_pan_token: 0,
             switcher_active: false,
+            last_app_foreground: None,
+            hide_floats_on_alt_tab: true,
             scratchpad: Default::default(),
             float_layer: Default::default(),
         })

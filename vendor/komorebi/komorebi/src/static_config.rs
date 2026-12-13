@@ -635,6 +635,9 @@ pub struct StaticConfig {
     /// Eligible main windows that open as visible Scratchpad members.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scratchpad_rules: Option<Vec<MatchingRule>>,
+    /// Minimize source floats and park visible Scratchpad members when Alt+Tab returns to tiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_floats_on_alt_tab: Option<bool>,
     /// Identify applications which should be managed as floating windows
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floating_applications: Option<Vec<MatchingRule>>,
@@ -946,7 +949,8 @@ impl From<&WindowManager> for StaticConfig {
             ignore_rules: None,
             floating_applications: None,
             manage_rules: None,
-            scratchpad_rules: None,
+            scratchpad_rules: Some(crate::scratchpad::RULES.lock().clone()),
+            hide_floats_on_alt_tab: Some(value.hide_floats_on_alt_tab),
             border_overflow_applications: None,
             tray_and_multi_window_applications: None,
             layered_applications: None,
@@ -1399,6 +1403,8 @@ impl StaticConfig {
             workspace_pan: None,
             workspace_pan_token: 0,
             switcher_active: false,
+            last_app_foreground: None,
+            hide_floats_on_alt_tab: value.hide_floats_on_alt_tab.unwrap_or(true),
             scratchpad: Default::default(),
             float_layer: Default::default(),
         };
@@ -1782,6 +1788,7 @@ impl StaticConfig {
             .unmanaged_window_operation_behaviour
             .unwrap_or_default();
         wm.resize_delta = value.resize_delta.unwrap_or(DEFAULT_RESIZE_DELTA);
+        wm.hide_floats_on_alt_tab = value.hide_floats_on_alt_tab.unwrap_or(true);
         wm.mouse_follows_focus = value
             .mouse_follows_focus
             .unwrap_or(DEFAULT_MOUSE_FOLLOWS_FOCUS);

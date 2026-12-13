@@ -481,6 +481,16 @@ impl WindowManager {
                 return Ok(());
             }
         }
+        // Remember the actual app, not the intermediate Explorer chooser. A
+        // passive activation of an inactive desktop is not proof of Alt+Tab.
+        let previous_app = self.last_app_foreground;
+        let explicit_switch =
+            legacy_switcher_selection || (native_foreground && self.switcher_active);
+        if (native_foreground || legacy_switcher_selection)
+            && WindowsApi::foreground_window().ok() == Some(hwnd)
+        {
+            self.last_app_foreground = Some(hwnd);
+        }
         // A parked HWND is not a tile on its former workspace. Discard delayed
         // Show/Uncloak notifications; only an actual foreground selection recalls it.
         if legacy_switcher_selection {
@@ -593,6 +603,13 @@ impl WindowManager {
             self.switcher_active = false;
         }
 
+        let dismiss_floats = explicit_switch
+            && switcher_selected
+            && self.returning_to_tile(
+                previous_app,
+                hwnd,
+                known_owner.or_else(|| self.minimized_window_origin(hwnd)),
+            );
         let mut scroll_current_workspace = false;
         let switcher_target = if switcher_selected {
             let hwnd = event.hwnd();
@@ -615,7 +632,7 @@ impl WindowManager {
                 scroll_current_workspace = self.focused_workspace().is_ok_and(|workspace| {
                     reveal_current_scrolling_selection(workspace, hwnd, foreground)
                 });
-                if !scroll_current_workspace {
+                if !scroll_current_workspace && !dismiss_floats {
                     if foreground == Some(hwnd) {
                         self.scratchpad.focused(hwnd);
                         self.sync_float_layer();
@@ -629,7 +646,11 @@ impl WindowManager {
         } else {
             None
         };
-        if switcher_selected && switcher_target.is_none() && !scroll_current_workspace {
+        if switcher_selected
+            && switcher_target.is_none()
+            && !scroll_current_workspace
+            && !dismiss_floats
+        {
             return Ok(());
         }
 
@@ -839,6 +860,9 @@ impl WindowManager {
         #[allow(clippy::useless_asref)]
         // We don't have From implemented for &mut WindowManager
         let initial_state = State::from(self.as_ref());
+        if dismiss_floats {
+            self.dismiss_source_floats(hwnd)?;
+        }
         let mut reconciled_focus = false;
 
         if let Some((m, w)) = float_home

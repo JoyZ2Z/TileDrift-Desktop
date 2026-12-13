@@ -46,7 +46,7 @@ function Get-DesktopCoreIdentity([string] $Root) {
 function Assert-DesktopPayload {
     param([string] $Root, [switch] $ProfilesOnly, [switch] $Restoring)
     $required = @(
-        'runtime/AltResize.ahk','runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1','runtime/FocusScrollingColumn.ps1',
+        'komodesk.ps1','runtime/AltResize.ahk','runtime/WorkspacePanTrial.ps1','runtime/Start-Yasb.ps1','runtime/FocusScrollingColumn.ps1',
         'scripts/Native.ps1','profiles/komorebi/komorebi.json','profiles/komorebi/whkdrc','profiles/komorebi/schema.json',
         'profiles/komorebi/save-komorebi-window-modes.ps1','profiles/komorebi/applications.json',
         'profiles/windows-touchpad.json','profiles/yasb/config.yaml','profiles/yasb/themes/cosmic.qml',
@@ -80,6 +80,9 @@ function Assert-DesktopPayload {
     $schema = Get-Content -LiteralPath "$Root/profiles/komorebi/schema.json" -Raw | ConvertFrom-Json -AsHashtable
     if (!$schema.properties.scratchpad_rules -or $config.scratchpad_rules -isnot [array]) {
         throw 'Expected the desktop schema and a scratchpad_rules array. Use [] to disable automatic membership.'
+    }
+    if ($config.Contains('hide_floats_on_alt_tab') -and $config.hide_floats_on_alt_tab -isnot [bool]) {
+        throw 'hide_floats_on_alt_tab must be true or false'
     }
     foreach ($rule in $config.scratchpad_rules) {
         if ($null -eq $rule -or $rule.Count -eq 0) { throw 'Empty Scratchpad rule' }

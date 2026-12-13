@@ -22,6 +22,31 @@ cd komorebi-yasb-desktop
 
 已安装的固定应用会在本机重新创建快捷方式。One Commander、VS Code 和 Codex 需要单独安装。便携版 LX Music 可用 `-LxMusicExe 'D:\Apps\lx-music-desktop.exe'` 让媒体栏右键重新打开播放源。三指跟手需要 Windows Precision Touchpad。如果登录当前会话时 Windows 仍响应之前的原生滑动设置，注销再登录一次。
 
+## 自定义设置
+
+在安装目录使用 PowerShell 7 运行 `.\komodesk.ps1`。仓库根目录的同名脚本默认编辑安装模板。也可显式指定 `-Root <安装目录或仓库目录>`，优先级高于环境变量 `KOMODESK_ROOT`。无需联网或常驻进程。
+
+```powershell
+.\komodesk.ps1 doctor -Json
+.\komodesk.ps1 paths
+.\komodesk.ps1 keys Alt+Q
+.\komodesk.ps1 keys Alt+Q Alt+B            # 只预览
+.\komodesk.ps1 keys Alt+Q Alt+B -Apply
+.\komodesk.ps1 motion                      # pill、hover、press 时长，单位为毫秒
+.\komodesk.ps1 motion pill 165 -Apply
+.\komodesk.ps1 layout                      # alpha 非焦点不透明度、gap 窗口内边距、margin 工作区边距
+.\komodesk.ps1 pad                         # 当前规则
+.\komodesk.ps1 pad add Example.exe -Apply
+.\komodesk.ps1 pad remove Example.exe -Apply
+.\komodesk.ps1 switch off -Apply           # 关闭 Alt+Tab 浮窗自动收起
+.\komodesk.ps1 switch on -Apply
+.\komodesk.ps1 undo layout -Apply
+```
+
+写入需要 `-Apply`。工具只改配置文件。快捷键用原 Alt+O 重载，Komorebi 配置用 Alt+Shift+O 重载，YASB 按原来的文件监听设置更新。新增规则在下次创建匹配的主窗口时生效。快捷键仅支持 whkd 的常用键位，会检查文件内冲突和部分保留键，不改 AutoHotkey 的左 Win、Win+数字或 Alt+Z。其他软件占用的组合键仍需自行确认。
+
+每个文件保留上一次修改前的副本，放在 `%LOCALAPPDATA%\KomoDesk-History`。操作 `pad`、`layout`、`switch` 共用 komorebi.json，用 `undo layout` 回退。hover 和 press 共用一个文件。修改后如果其他程序又写了同一文件，工具会停止回退。用 `.\tests\Test-KomoDesk.ps1` 在临时目录测试。
+
 ## 常用操作
 
 | 操作 | 快捷键或手势 |
@@ -70,9 +95,9 @@ Ditto 等弹窗在前台时，同屏由 Komorebi 置顶的普通浮窗和 Scratc
 | --- | --- | --- |
 | 左侧 | 平铺 | 跟随 Komorebi 的布局顺序。VST 的主窗排第一，右侧从上到下排列。交换窗口时图标跟着换位，单纯切焦点不会重排。 |
 | 中间 | 普通浮窗 | 用小方角标标识。最小化后仍在这一组，切到其他工作区时不显示。 |
-| 右侧青框 | Scratchpad | 可以跨工作区召唤，只有当前焦点成员高亮。点击图标可以单独叫出或收起。通过 Alt+Tab 切区时保留已展开的成员。三指纵滑、Alt+数字等普通切区操作仍会收起，取消手势则留在原区。 |
+| 右侧青框 | Scratchpad | 可以跨工作区召唤，只有当前焦点成员高亮。点击图标可以单独叫出或收起。从浮窗通过 Alt+Tab 返回平铺时默认收起。三指纵滑、Alt+数字等普通切区操作仍会收起，取消手势则留在原区。 |
 
-收起的 Scratchpad 窗口在顶栏保留图标，从 Windows 原生 Alt+Tab 列表隐藏。展开后它可以参与 Alt+Tab。切到平铺窗口时，键盘焦点交给所选窗口，Scratchpad 仍保持置顶，单按左 Win 即可收起。应用自身的全屏、最大化和 Monocle 仍优先。若应用拒绝隐藏，管理器保留 Cloak 并记录警告，此时系统切换器可能仍显示它。
+收起的 Scratchpad 窗口在顶栏保留图标，从 Windows 原生 Alt+Tab 列表隐藏。展开后它可以参与 Alt+Tab。鼠标点击平铺窗口仍保留置顶。默认开启 `hide_floats_on_alt_tab`，使用 Alt+Tab 从浮窗切到平铺窗口时，原工作区的普通浮窗最小化，展开的 Scratchpad 成员收起。切到其他浮窗、切换两个平铺窗口或取消选择不触发。关闭该选项可保留原来的置顶行为。应用自身的全屏、最大化和 Monocle 仍优先。若应用拒绝隐藏，管理器保留 Cloak 并记录警告，此时系统切换器可能仍显示它。
 
 平铺窗口最小化后，图标留在原工作区的平铺组，切走再回来仍保留位置。例如 VST 中依次有 A、B、C，最小化主窗 A 后，B 暂时占据主位。还原 A 后，A 回到主位，B、C 回到右侧。若期间关闭或移动了其他窗口，程序会根据仍存在的相邻窗口确定插入位置。
 
