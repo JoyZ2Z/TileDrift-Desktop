@@ -668,6 +668,17 @@ impl WindowsApi {
         );
     }
 
+    pub(crate) fn position_column_frame(layouts: &[(isize, Rect)]) -> bool {
+        Self::position_animation_batch(
+            layouts,
+            false,
+            false,
+            true,
+            std::time::Duration::from_millis(24),
+            None,
+        )
+    }
+
     pub(crate) fn translate_workspace_frame(layouts: &[(isize, Rect)]) {
         Self::position_animation_batch(
             layouts,
@@ -1101,6 +1112,46 @@ impl WindowsApi {
             unsafe { GetWindowRect(HWND(as_ptr!(hwnd)), &mut rect) }.process()?;
             Ok(Rect::from(rect))
         }
+    }
+
+    /// Query a foreign window once before interactive sizing, outside the WM
+    /// lock. MINMAXINFO uses outer bounds, while the strip uses painted bounds.
+    pub(crate) fn minimum_visible_width(id: isize, timeout_ms: u32) -> Option<i32> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, MINMAXINFO, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK,
+            SM_CYMINTRACK, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW,
+            WM_GETMINMAXINFO,
+        };
+        let (pid, _) = Self::window_thread_process_id(id);
+        if pid == 0 || pid == Self::current_process_id() || timeout_ms == 0 {
+            return None;
+        }
+        let hwnd = HWND(as_ptr!(id));
+        let mut limits = MINMAXINFO::default();
+        // USER32 marshals this system message across processes. Do not pass a
+        // borrowed buffer to a same-process window that could outlive a timeout.
+        unsafe {
+            limits.ptMinTrackSize.x = GetSystemMetrics(SM_CXMINTRACK);
+            limits.ptMinTrackSize.y = GetSystemMetrics(SM_CYMINTRACK);
+            limits.ptMaxTrackSize.x = GetSystemMetrics(SM_CXMAXTRACK);
+            limits.ptMaxTrackSize.y = GetSystemMetrics(SM_CYMAXTRACK);
+            limits.ptMaxSize = limits.ptMaxTrackSize;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                WPARAM(0),
+                LPARAM(std::ptr::addr_of_mut!(limits) as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                timeout_ms,
+                None,
+            );
+            if ok.0 == 0 {
+                return None;
+            }
+        }
+        let shadow = Self::shadow_rect(hwnd).ok()?.right;
+        let width = limits.ptMinTrackSize.x.checked_sub(shadow)?;
+        (shadow >= 0 && width > 0).then_some(width)
     }
 
     /// shadow_rect computes the offset of the shadow position of the window to

@@ -143,6 +143,8 @@ pub enum SocketMessage {
     ToggleColumnStack,
     Pan(PanDirection),
     PanGesture(PanGesture),
+    ResizeDragEdge(isize, u8),
+    DragColumn(isize, u8),
     ChangeLayoutCustom(#[serde_as(as = "ResolvedPathBuf")] PathBuf),
     FlipLayout(Axis),
     ToggleWorkspaceWindowContainerBehaviour,

@@ -26,7 +26,6 @@ hotwatch = { workspace = true }
 lazy_static = { workspace = true }
 miow = "0.6"
 nanoid = "0.5"
-net2 = "0.2"
 os_info = "3.10"
 parking_lot = { workspace = true }
 paste = { workspace = true }

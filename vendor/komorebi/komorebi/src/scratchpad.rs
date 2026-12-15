@@ -1,12 +1,115 @@
-//! Manual and rule-based session membership. A shown member is one native float;
+//! Manual and rule-based membership. A shown member is one native float;
 //! a parked member is cloaked, detached and never routed to its former desk.
 use crate::core::ScratchpadAction as Action;
 use crate::core::config_generation::MatchingRule;
 use crate::styles::{ExtendedWindowStyle as Ex, WindowStyle as Style};
 use crate::window::{RuleDebug, Window, should_act};
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::Path;
+use std::sync::LazyLock;
 
 pub(crate) static RULES: parking_lot::Mutex<Vec<MatchingRule>> =
     parking_lot::Mutex::new(Vec::new());
+
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+struct RememberedApp {
+    exe: String,
+    class: String,
+}
+
+impl RememberedApp {
+    fn new(exe: &str, class: &str) -> Self {
+        // WPF appends a per-window identifier to this otherwise stable class.
+        let class = if class.starts_with("HwndWrapper[") {
+            class.split_once(";;").map_or(class, |(prefix, _)| prefix)
+        } else {
+            class
+        };
+        Self {
+            exe: exe.to_ascii_lowercase(),
+            class: class.to_ascii_lowercase(),
+        }
+    }
+
+    fn from_window(win: Window) -> Option<Self> {
+        let class = win.class().ok()?;
+        if class == "#32770"
+            || WindowsApi::has_owner(win.hwnd)
+            || win.style().ok()?.contains(Style::CHILD)
+            || win
+                .ex_style()
+                .ok()?
+                .intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::DLGMODALFRAME)
+        {
+            return None;
+        }
+        Some(Self::new(&win.exe().ok()?, &class))
+    }
+}
+
+fn remembered_path() -> std::path::PathBuf {
+    crate::DATA_DIR.join("scratchpad-apps.json")
+}
+
+const MAX_RULE_BYTES: usize = 1024 * 1024;
+
+fn read_remembered(path: &Path) -> color_eyre::Result<BTreeSet<RememberedApp>> {
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut data = Vec::new();
+            file.take(MAX_RULE_BYTES as u64 + 1)
+                .read_to_end(&mut data)?;
+            color_eyre::eyre::ensure!(
+                data.len() <= MAX_RULE_BYTES,
+                "Scratchpad rule file is too large"
+            );
+            Ok(serde_json::from_slice(
+                data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data),
+            )?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+static REMEMBERED: LazyLock<parking_lot::Mutex<BTreeSet<RememberedApp>>> = LazyLock::new(|| {
+    let apps = read_remembered(&remembered_path()).unwrap_or_else(|e| {
+        tracing::warn!("could not read Scratchpad whitelist: {e}");
+        BTreeSet::new()
+    });
+    parking_lot::Mutex::new(apps)
+});
+
+fn update_remembered(
+    path: &Path,
+    app: RememberedApp,
+    add: bool,
+) -> color_eyre::Result<BTreeSet<RememberedApp>> {
+    // Keep the previous whitelist intact if reading or saving fails.
+    let mut apps = read_remembered(path)?;
+    let changed = if add {
+        apps.insert(app)
+    } else {
+        apps.remove(&app)
+    };
+    if changed {
+        let data = serde_json::to_vec_pretty(&apps)?;
+        color_eyre::eyre::ensure!(
+            data.len() <= MAX_RULE_BYTES,
+            "Scratchpad rule file is too large"
+        );
+        crate::state::save_json(path, &data)?;
+    }
+    Ok(apps)
+}
+
+fn remember(app: Option<RememberedApp>, add: bool) -> color_eyre::Result<()> {
+    let Some(app) = app else { return Ok(()) };
+    let mut remembered = REMEMBERED.lock();
+    *remembered = update_remembered(&remembered_path(), app, add)?;
+    Ok(())
+}
 
 fn main_surface(info: &RuleDebug) -> bool {
     info.should_manage
@@ -34,6 +137,15 @@ fn rule_matches(info: &RuleDebug) -> bool {
     let regex = crate::REGEX_IDENTIFIERS.lock();
     let rules = RULES.lock();
     !rules.is_empty() && should_act(title, exe, class, path, &rules, &regex).is_some()
+}
+
+fn remembered_app(info: &RuleDebug) -> bool {
+    main_surface(info)
+        && info
+            .exe_name
+            .as_ref()
+            .zip(info.class.as_ref())
+            .is_some_and(|(exe, class)| REMEMBERED.lock().contains(&RememberedApp::new(exe, class)))
 }
 use crate::window_manager::WindowManager;
 use crate::windows_api::WindowsApi;
@@ -98,7 +210,7 @@ impl Scratchpad {
     }
     pub(crate) fn candidate(&self, win: Window, info: &RuleDebug) -> Option<u32> {
         if self.contains(win.hwnd)
-            || !rule_matches(info)
+            || !(rule_matches(info) || remembered_app(info))
             || WindowsApi::has_owner(win.hwnd)
             || win.is_maximized()
             || !win.is_visible()
@@ -273,7 +385,7 @@ impl WindowManager {
     // Startup enumeration precedes the first live Show. Reconcile only
     // visible, single-window slots after restoring the same-session dump.
     pub fn adopt_startup_scratchpad(&mut self) {
-        if RULES.lock().is_empty() {
+        if RULES.lock().is_empty() && REMEMBERED.lock().is_empty() {
             return;
         }
         let foreground = WindowsApi::foreground_window().ok();
@@ -328,7 +440,7 @@ impl WindowManager {
         }
     }
 
-    pub(crate) fn resume_pad(&mut self, state: &crate::state::State) {
+    pub(crate) fn resume_pad(&mut self, state: &mut crate::state::State) {
         if !self.scratchpad.is_empty() || state.restart_pad.is_empty() {
             return;
         }
@@ -342,7 +454,6 @@ impl WindowManager {
                 || !win.is_window()
                 || win.process_id() != e.pid
                 || win.exe().as_ref().ok() != Some(&e.exe)
-                || win.is_miminized()
                 || WindowsApi::has_owner(h)
             {
                 continue;
@@ -360,8 +471,25 @@ impl WindowManager {
                 continue;
             }
             self.scratchpad.register(h, e.pid, e.tiled);
-            if e.hidden && (self.hide_pad_member(h).is_err() || !self.scratchpad.parked(h)) {
-                self.scratchpad.forget(h);
+            // A native minimize can survive restart even when the parked
+            // cloak has been removed. Keep membership without activating it.
+            if e.hidden || win.is_miminized() {
+                if self.hide_pad_member(h).is_err() || !self.scratchpad.parked(h) {
+                    self.scratchpad.forget(h);
+                    continue;
+                }
+                // The window may have minimized after the snapshot was saved.
+                // Don't let apply_state put that parked HWND back on its desk.
+                if !e.hidden {
+                    for desk in state
+                        .monitors
+                        .elements_mut()
+                        .iter_mut()
+                        .flat_map(|m| m.workspaces_mut())
+                    {
+                        detach_float(desk, h);
+                    }
+                }
             }
         }
         self.scratchpad.recent.sort_by_key(|h| {
@@ -397,6 +525,14 @@ impl WindowManager {
                 .floating_windows_mut()
                 .push_back(Window::from(h));
         }
+    }
+
+    pub(crate) fn close_pad_to_tray(&mut self, h: isize) {
+        // A tray close can reuse this HWND on the next launch. A stale float
+        // would prevent a fresh admission, even with a matching saved rule.
+        self.detach_pad_float(h);
+        self.retire_pad(h);
+        self.update_known_hwnds();
     }
 
     pub(crate) fn retire_pad(&mut self, h: isize) {
@@ -484,10 +620,13 @@ impl WindowManager {
     }
 
     fn add_pad(&mut self, h: isize) -> color_eyre::Result<()> {
-        if self.scratchpad.contains(h) || WindowsApi::foreground_window().ok() != Some(h) {
+        if WindowsApi::foreground_window().ok() != Some(h) {
             return Ok(());
         }
         let win = Window::from(h);
+        if self.scratchpad.owns(h) {
+            return remember(RememberedApp::from_window(win), true);
+        }
         let pid = win.process_id();
         if pid == 0
             || !win.is_visible()
@@ -498,15 +637,18 @@ impl WindowManager {
         {
             return Ok(());
         }
+        let identity = RememberedApp::from_window(win);
         let Some(tiled) = attach_visible(self.focused_workspace_mut()?, h)? else {
             return Ok(());
         };
         self.scratchpad.register(h, pid, tiled);
+        // A later layout error must not discard a successful membership change.
+        let persisted = remember(identity, true);
         if tiled {
             self.update_focused_workspace(false, false)?;
         }
         self.sync_float_layer();
-        Ok(())
+        persisted
     }
 
     fn release_pad(&mut self, h: isize) -> color_eyre::Result<()> {
@@ -516,16 +658,18 @@ impl WindowManager {
         if e.hidden || !e.live() || WindowsApi::foreground_window().ok() != Some(h) {
             return Ok(());
         }
+        let identity = RememberedApp::from_window(Window::from(h));
         let Some(retiled) = release_visible(self.focused_workspace_mut()?, h, e.tiled)? else {
             return Ok(());
         };
         self.scratchpad.manual_remove(h);
+        let persisted = remember(identity, false);
         self.forget_minimized_window(h);
         if retiled {
             self.update_focused_workspace(false, false)?;
         }
         self.sync_float_layer();
-        Ok(())
+        persisted
     }
 
     pub(crate) fn run_pad(&mut self, action: Action) -> color_eyre::Result<()> {
@@ -628,6 +772,46 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staging_preserves_existing_files_and_rejects_oversized_rules() {
+        let dir = std::env::temp_dir().join(format!("pad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("apps.json");
+        let stale = dir.join("apps.json.tmp");
+        std::fs::write(&stale, b"untouched").unwrap();
+        update_remembered(&path, RememberedApp::new("demo.exe", "Main"), true).unwrap();
+        assert_eq!(std::fs::read(&stale).unwrap(), b"untouched");
+        std::fs::write(&path, vec![b' '; MAX_RULE_BYTES + 1]).unwrap();
+        assert!(read_remembered(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(stale).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn remembered_main_window_survives_relaunch_but_not_explicit_removal() {
+        let path = std::env::temp_dir().join(format!("pad-{}.json", uuid::Uuid::new_v4()));
+        let first = || RememberedApp::new("Example.exe", "HwndWrapper[Example;;first]");
+        let second = || RememberedApp::new("EXAMPLE.exe", "HwndWrapper[Example;;second]");
+        let preview = RememberedApp::new("Example.exe", "HwndWrapper[Example;Preview;first]");
+        let unrelated = || RememberedApp::new("Other.exe", "Chrome_WidgetWin_1");
+        assert_eq!(first(), second());
+        assert_ne!(first(), preview);
+        assert_eq!(update_remembered(&path, first(), true).unwrap().len(), 1);
+        assert_eq!(update_remembered(&path, second(), true).unwrap().len(), 1);
+        assert!(read_remembered(&path).unwrap().contains(&second()));
+        update_remembered(&path, unrelated(), true).unwrap();
+        update_remembered(&path, second(), false).unwrap();
+        assert_eq!(
+            read_remembered(&path).unwrap(),
+            BTreeSet::from([unrelated()])
+        );
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(update_remembered(&path, first(), true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn visible_float_keeps_its_slot_and_focus_on_membership_changes() {
         let mut ws = Workspace::default();

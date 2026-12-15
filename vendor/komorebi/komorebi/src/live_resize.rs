@@ -13,6 +13,7 @@
 //! ends the same with its steps as without them, and one that goes back to where
 //! it began puts the neighbours back.
 
+pub(crate) mod column;
 mod edge;
 
 use crate::WindowsApi;
@@ -43,20 +44,80 @@ use std::time::Instant;
 /// that is refreshed 60 times a second
 const STEP_INTERVAL: Duration = Duration::from_millis(16);
 
+fn resize_corner(side: u8, left: bool, right: bool, up: bool, down: bool) -> u8 {
+    let horizontal = match (side % 3, left, right) {
+        (1, true, _) | (2, true, false) => 1,
+        (2, _, true) | (1, false, true) => 2,
+        _ => 0,
+    };
+    let vertical = match (side / 3, up, down) {
+        (1, true, _) | (2, true, false) => 3,
+        (2, _, true) | (1, false, true) => 6,
+        _ => 0,
+    };
+    horizontal + vertical
+}
+
+/// Native Alt-drag may only grab an edge the active layout can resize.
+pub(crate) fn resize_drag_edge(ws: &crate::workspace::Workspace, hwnd: isize, side: u8) -> u8 {
+    use OperationDirection::{Down, Left, Right, Up};
+    if !ws.tile
+        || ws.monocle_container.is_some()
+        || ws.maximized_window.is_some()
+        || side == 0
+        || side > 8
+    {
+        return side;
+    }
+    let Some(idx) = ws.container_idx_for_window(hwnd) else {
+        return side;
+    };
+    if ws.is_scrolling() {
+        let Some(space) = &ws.scrolling else {
+            return side;
+        };
+        let id = &ws.containers()[idx].id;
+        let horizontal = side % 3;
+        // Keep the grip stable. The strip can run out of room at any time
+        // during a native drag, even if neither end was flush at the press.
+        let vertical = if space.column_of(id).is_some_and(|column| column.len() == 1) {
+            0
+        } else {
+            side - side % 3
+        };
+        return horizontal + vertical;
+    }
+    let Some(count) = std::num::NonZeroUsize::new(ws.containers().len()) else {
+        return side;
+    };
+    let direction = ws.layout.as_boxed_direction();
+    let valid = |edge: OperationDirection| {
+        edge.destination(
+            direction.as_ref(),
+            ws.layout_flip,
+            idx,
+            count,
+            ws.layout_options,
+        )
+        .is_some()
+    };
+    resize_corner(side, valid(Left), valid(Right), valid(Up), valid(Down))
+}
+
 /// Lays out what is laid out while it is alive at once, and not animated: the
 /// neighbours of a window that is dragged follow it as it goes, and are not to be
 /// seen catching up
 pub struct Snapping {
-    previous_anchor: Option<(isize, i32)>,
+    previous_anchor: Option<(isize, Rect)>,
     previous_pinned: isize,
 }
 
 thread_local! {
     static PINNED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static RESIZE_PREVIEW_ANCHOR: std::cell::Cell<Option<(isize, i32)>> = const { std::cell::Cell::new(None) };
+    static RESIZE_PREVIEW_ANCHOR: std::cell::Cell<Option<(isize, Rect)>> = const { std::cell::Cell::new(None) };
 }
 
-pub(crate) fn resize_preview_anchor() -> Option<(isize, i32)> {
+pub(crate) fn resize_preview_anchor() -> Option<(isize, Rect)> {
     RESIZE_PREVIEW_ANCHOR.get()
 }
 
@@ -71,9 +132,9 @@ impl Snapping {
         }
     }
 
-    pub(crate) fn for_drag(hwnd: isize, left: i32) -> Self {
+    pub(crate) fn for_drag(hwnd: isize, actual: Rect) -> Self {
         let snapping = Self::new(true);
-        RESIZE_PREVIEW_ANCHOR.set(Some((hwnd, left)));
+        RESIZE_PREVIEW_ANCHOR.set(Some((hwnd, actual)));
         snapping
     }
 }
@@ -185,7 +246,23 @@ const SETTLE_TOLERANCE: i32 = 2;
 /// Which drag the windows are being looked at after
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 
-static SETTLE: OnceLock<Sender<(usize, usize, usize)>> = OnceLock::new();
+struct Release {
+    generation: usize,
+    monitor: usize,
+    workspace: usize,
+    column: Option<column::Landing>,
+}
+
+static SETTLE: OnceLock<(Sender<Release>, crossbeam_channel::Receiver<Release>)> = OnceLock::new();
+
+// Producers hold the WM lock. Replace a queued release instead of losing
+// the newest one when several drags finish inside a verification interval.
+fn schedule_settle(release: Release) {
+    if let Some((tx, rx)) = SETTLE.get() {
+        let _ = rx.try_recv();
+        let _ = tx.try_send(release);
+    }
+}
 
 /// Whether a window that is at `rect` is not where it is to be, `layout`
 fn is_off(rect: &Rect, layout: &Rect) -> bool {
@@ -351,7 +428,9 @@ static STEPS: OnceLock<Sender<()>> = OnceLock::new();
 
 /// What the workspace was when the user took hold of the edge of a window
 struct Kept {
+    bounds: Option<edge::Bounds>,
     edge: Option<edge::Drag>,
+    alt_resize: bool,
     hwnd: isize,
     monitor_idx: usize,
     workspace_idx: usize,
@@ -379,6 +458,13 @@ fn resize_room(workspace: &crate::workspace::Workspace) -> Option<i32> {
 }
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+static ALT_RESIZE_START: Mutex<Option<(isize, u8, Instant)>> = Mutex::new(None);
+
+/// The existing edge request immediately precedes the native SC_SIZE.
+/// Keep a short, one-use hint for the manager's corresponding start event.
+pub(crate) fn arm_alt_resize(hwnd: isize, side: u8) {
+    *ALT_RESIZE_START.lock() = Some((hwnd, side, Instant::now()));
+}
 
 /// Whether the window is one that the user has hold of by an edge, which is
 /// theirs until they let go: it is not put on its tile by a layout
@@ -478,21 +564,27 @@ pub fn listen_for_steps(wm: Arc<Mutex<WindowManager>>) {
     // a drag is over the windows are looked at, a quarter of a second after, when
     // they have done what they were going to, and any that are not where they are to
     // be are sent there again, and looked at once more after that.
-    let (settle_tx, settle_rx) = bounded::<(usize, usize, usize)>(1);
-    if SETTLE.set(settle_tx).is_ok() {
+    let (settle_tx, settle_rx) = bounded::<Release>(1);
+    if SETTLE.set((settle_tx, settle_rx.clone())).is_ok() {
         let wm = wm.clone();
 
         std::thread::spawn(move || {
-            while let Ok((generation, monitor_idx, workspace_idx)) = settle_rx.recv() {
+            let mut next = settle_rx.recv();
+            'next: while let Ok(mut release) = next {
                 for wait in SETTLE_AFTER {
-                    std::thread::sleep(wait);
+                    if let Ok(newer) = settle_rx.recv_timeout(wait) {
+                        next = Ok(newer);
+                        continue 'next;
+                    }
 
-                    // another drag has begun
-                    if GENERATION.load(Ordering::SeqCst) != generation {
+                    // Check after taking the lock so an old settle cannot
+                    // reposition the windows of a newly started drag.
+                    let mut manager = wm.lock();
+                    if GENERATION.load(Ordering::SeqCst) != release.generation {
                         break;
                     }
 
-                    match wm.lock().live_resize_settle(monitor_idx, workspace_idx) {
+                    match manager.live_resize_settle(&mut release) {
                         Ok(0) => {
                             tracing::debug!(
                                 "live resize: after the drag, every window is where it is to be"
@@ -511,9 +603,7 @@ pub fn listen_for_steps(wm: Arc<Mutex<WindowManager>>) {
                     }
                 }
 
-                // the windows have done what they were going to, if there is
-                // no other drag that the pictures are for
-                if GENERATION.load(Ordering::SeqCst) == generation {}
+                next = settle_rx.recv();
             }
         });
     }
@@ -605,6 +695,12 @@ impl WindowManager {
     /// is not known to be either yet: what the workspace is is kept in case it
     /// is an edge.
     pub fn live_resize_begin(&mut self, hwnd: isize, started_from: Rect) {
+        let alt_side = ALT_RESIZE_START
+            .lock()
+            .take()
+            .and_then(|(target, side, at)| {
+                (target == hwnd && at.elapsed() < Duration::from_millis(500)).then_some(side)
+            });
         crate::windows_api::chromium::forget(hwnd);
         GENERATION.fetch_add(1, Ordering::SeqCst);
         cancel_pan_positions();
@@ -630,17 +726,25 @@ impl WindowManager {
             return;
         }
 
-        let edge = (workspace.is_scrolling() && workspace.containers().len() > 1)
+        let bounds = (workspace.is_scrolling() && alt_side.is_none_or(|side| side <= 2))
             .then(|| {
-                let tile = *workspace
-                    .latest_layout
-                    .get(workspace.container_idx_for_window(hwnd)?)?;
-                let room = resize_room(workspace)?;
-                edge::Drag::start(hwnd, tile, self.focused_monitor()?.size, room)
+                edge::Bounds::new(
+                    workspace.scrolling.as_ref()?,
+                    workspace.container_idx_for_window(hwnd)?,
+                    resize_room(workspace)?,
+                )
             })
             .flatten();
+        let edge = bounds.filter(|_| alt_side.is_none()).and_then(|bounds| {
+            let tile = *workspace
+                .latest_layout
+                .get(workspace.container_idx_for_window(hwnd)?)?;
+            edge::Drag::start(hwnd, tile, started_from, bounds)
+        });
         *KEPT.lock() = Some(Kept {
+            bounds,
             edge,
+            alt_resize: alt_side.is_some(),
             hwnd,
             monitor_idx,
             workspace_idx,
@@ -669,8 +773,8 @@ impl WindowManager {
             return Ok(());
         }
 
-        let pinned = kept.edge.as_ref().and_then(edge::Drag::target);
-        let now = match pinned {
+        let mut pinned = kept.edge.as_ref().and_then(edge::Drag::target);
+        let mut now = match pinned {
             Some(rect) => rect,
             None => WindowsApi::window_rect(kept.hwnd)?,
         };
@@ -693,21 +797,37 @@ impl WindowManager {
 
         // a window that opens or closes in the middle of a drag changes what the
         // layout is made of: there is nothing to follow until the end
-        if !workspace.tile || workspace.containers().len() != kept.containers {
+        if !workspace.tile
+            || workspace.containers().len() != kept.containers
+            || workspace.layer != WorkspaceLayer::Tiling
+            || workspace.maximized_window.is_some()
+            || workspace.monocle_container.is_some()
+            || (kept.bounds.is_some() && !workspace.is_scrolling())
+        {
             return Ok(());
         }
 
+        let Some(idx) = workspace.container_idx_for_window(kept.hwnd) else {
+            return Ok(());
+        };
+        let tile = kept.latest_layout.get(idx);
+        // Only Windows border drags use the physical screen-edge fallback.
+        // Use the entire displacement on the crossing frame, even if there
+        // is no more input before release.
+        if !kept.alt_resize
+            && kept.edge.is_none()
+            && let (Some(bounds), Some(&tile)) = (kept.bounds, tile)
+            && let Some(drag) = edge::Drag::handoff(kept.hwnd, tile, now, bounds)
+        {
+            now = drag.initial_target();
+            pinned = Some(now);
+            kept.edge = Some(drag);
+        }
         workspace.resize_dimensions = kept.resize_dimensions.clone();
         workspace.latest_layout = kept.latest_layout.clone();
         workspace.scrolling = kept.scrolling.clone();
 
-        if let Some(idx) = workspace.container_idx_for_window(kept.hwnd) {
-            workspace.focus_container(idx);
-        }
-
-        let tile = workspace
-            .container_idx_for_window(kept.hwnd)
-            .and_then(|idx| kept.latest_layout.get(idx));
+        workspace.focus_container(idx);
         let started_from = if pinned.is_some() {
             tile.copied().unwrap_or(kept.started_from)
         } else {
@@ -720,29 +840,18 @@ impl WindowManager {
 
         kept.stepped = true;
 
-        // Once there is no more content beyond an end, the native edge
-        // would move the whole strip into empty space. Transfer ownership
-        // only on that boundary, preserving the displacement already made.
-        let mut taking_over = false;
-        if kept.edge.is_none()
-            && let Some(tile) = tile.copied()
-            && now.right < tile.right
-        {
-            let ws = self.focused_workspace_mut()?;
-            if ws.resize_reaches_strip_end()
-                && let Some(room) = resize_room(ws)
-            {
-                kept.edge = edge::Drag::handoff(kept.hwnd, tile, now, room);
-                taking_over = kept.edge.is_some();
+        let _snapping = if pinned.is_some() {
+            if let (Some(space), Some(edge)) = (
+                self.focused_workspace_mut()?.scrolling.as_mut(),
+                kept.edge.as_ref(),
+            ) {
+                space.constrain_resize(edge.keep_right());
             }
-        }
-        let _snapping = if pinned.is_some() || taking_over {
-            self.focused_workspace_mut()?.pan_scrolling_within_view(0.0);
             let step = Snapping::new(true);
             PINNED.set(kept.hwnd);
             step
         } else {
-            Snapping::for_drag(kept.hwnd, now.left)
+            Snapping::for_drag(kept.hwnd, now)
         };
         native_frame::with_frame(|| {
             self.focused_monitor_mut()
@@ -751,7 +860,23 @@ impl WindowManager {
         })
     }
 
-    pub(crate) fn pinned_resize(&self, hwnd: isize) -> Option<(Rect, Rect)> {
+    pub(crate) fn snap_alt_resize_on_release(&self, hwnd: isize) -> bool {
+        KEPT.lock().as_ref().is_some_and(|drag| {
+            drag.alt_resize
+                && drag.hwnd == hwnd
+                && self.focused_monitor_idx() == drag.monitor_idx
+                && self.focused_workspace_idx().ok() == Some(drag.workspace_idx)
+                && self.focused_workspace().is_ok_and(|ws| {
+                    ws.tile
+                        && ws.layer == WorkspaceLayer::Tiling
+                        && ws.containers().len() == drag.containers
+                        && ws.monocle_container.is_none()
+                        && ws.maximized_window.is_none()
+                })
+        })
+    }
+
+    pub(crate) fn pinned_resize(&self, hwnd: isize) -> Option<(Rect, Rect, bool)> {
         let kept = KEPT.lock();
         let k = kept.as_ref()?;
         let ws = self.focused_workspace().ok()?;
@@ -764,7 +889,8 @@ impl WindowManager {
             return None;
         }
         let tile = *k.latest_layout.get(ws.container_idx_for_window(hwnd)?)?;
-        Some((tile, k.edge.as_ref()?.target()?))
+        let drag = k.edge.as_ref()?;
+        Some((tile, drag.target()?, drag.keep_right()))
     }
 
     /// The user has let go: the workspace is what it was when they took hold,
@@ -800,14 +926,12 @@ impl WindowManager {
         }
 
         // a step may have left a window short of where the end of the drag sends it
-        // a step may have left a window short of where the end of the drag sends it
-        if let Some(settle) = SETTLE.get() {
-            let _ = settle.try_send((
-                GENERATION.load(Ordering::SeqCst),
-                kept.monitor_idx,
-                kept.workspace_idx,
-            ));
-        }
+        schedule_settle(Release {
+            generation: GENERATION.load(Ordering::SeqCst),
+            monitor: kept.monitor_idx,
+            workspace: kept.workspace_idx,
+            column: None,
+        });
 
         Some(snapping)
     }
@@ -815,14 +939,11 @@ impl WindowManager {
     /// Send the windows of the workspace that are not where its layout puts them
     /// to where it does, and say how many there were. Nothing is done for another
     /// workspace than the one that is on show.
-    pub fn live_resize_settle(
-        &mut self,
-        monitor_idx: usize,
-        workspace_idx: usize,
-    ) -> eyre::Result<usize> {
+    fn live_resize_settle(&mut self, release: &mut Release) -> eyre::Result<usize> {
         if self.is_paused
-            || self.focused_monitor_idx() != monitor_idx
-            || self.focused_workspace_idx()? != workspace_idx
+            || self.pan_active
+            || self.focused_monitor_idx() != release.monitor
+            || self.focused_workspace_idx()? != release.workspace
         {
             return Ok(0);
         }
@@ -837,6 +958,7 @@ impl WindowManager {
         }
 
         let mut sent = 0;
+        let mut refused = None;
 
         for (idx, container) in workspace.containers().iter().enumerate() {
             let (Some(layout), Some(window)) =
@@ -848,6 +970,8 @@ impl WindowManager {
             if crate::HIDDEN_HWNDS.lock().contains(&window.hwnd)
                 || is_dragging(window.hwnd)
                 || window.is_miminized()
+                || crate::native_fullscreen::active(window.hwnd)
+                || window.is_maximized()
             {
                 continue;
             }
@@ -856,6 +980,12 @@ impl WindowManager {
                 continue;
             };
 
+            if let Some(column) = release.column.as_mut()
+                && column.refused(window.hwnd, layout, &rect)
+            {
+                refused = Some(rect.right);
+                break;
+            }
             if is_off(&rect, layout) {
                 tracing::debug!(
                     "live resize: hwnd {} is at {rect:?} after the drag, sent again to {layout:?}",
@@ -866,12 +996,37 @@ impl WindowManager {
             }
         }
 
+        if let (Some(column), Some(width)) = (&release.column, refused)
+            && column.reflow(self.focused_workspace_mut()?, width)
+        {
+            let _final = Snapping::new(false);
+            self.update_focused_workspace(false, false)?;
+            crate::border_manager::send_notification(None);
+        }
         Ok(sent)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alt_drag_grabs_only_edges_that_can_move() {
+        // Left main, right upper, right lower, and an isolated tile.
+        assert_eq!(
+            [4, 5, 7, 8].map(|s| super::resize_corner(s, false, true, false, false)),
+            [2; 4]
+        );
+        assert_eq!(
+            [4, 5, 7, 8].map(|s| super::resize_corner(s, true, false, false, true)),
+            [7; 4]
+        );
+        assert_eq!(
+            [4, 5, 7, 8].map(|s| super::resize_corner(s, true, false, true, false)),
+            [4; 4]
+        );
+        assert_eq!(super::resize_corner(5, false, false, false, false), 0);
+    }
+
     #[test]
     fn a_window_is_shifted_along_the_screen_and_nowhere_else() {
         let rect = Rect {

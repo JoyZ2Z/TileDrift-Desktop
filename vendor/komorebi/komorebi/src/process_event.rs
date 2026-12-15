@@ -40,7 +40,7 @@ use crate::workspace::Workspace;
 use crate::workspace::WorkspaceLayer;
 
 // A foreground event can arrive before Show, after Hide, or while rules move
-// a window. Only an explicit switcher selection may revive a minimized owner.
+// a window. A verified activation can also revive a minimized owner.
 fn owns_event_target(workspace: &Workspace, hwnd: isize, shell_selection: bool) -> bool {
     workspace.contains_window(hwnd)
         || (shell_selection && workspace.minimized_origins.contains_key(&hwnd))
@@ -49,7 +49,7 @@ fn owns_event_target(workspace: &Workspace, hwnd: isize, shell_selection: bool) 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SelectionSource {
     Switcher,
-    RestoredFloat,
+    Application,
     Background,
 }
 
@@ -142,9 +142,19 @@ fn should_retry_scrolling_foreground(
         && offscreen_scrolling_focus_event(event, workspace, Some(event.hwnd())).is_some()
 }
 
+fn activation_event(event: WindowManagerEvent) -> bool {
+    matches!(
+        event,
+        WindowManagerEvent::FocusChange(WinEvent::ObjectFocus | WinEvent::SystemForeground, _)
+            | WindowManagerEvent::Show(WinEvent::ObjectShow | WinEvent::SystemMinimizeEnd, _)
+            | WindowManagerEvent::Uncloak(..)
+    )
+}
+
 struct ForegroundRetry {
     event: WindowManagerEvent,
     workspace: (usize, usize),
+    home: Option<(usize, usize)>,
     timer: crossbeam_channel::Receiver<Instant>,
 }
 
@@ -241,7 +251,7 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
             let (event, retry_workspace) = crossbeam_channel::select_biased! {
                 recv(timer) -> _ => {
                     let Some(retry) = pending.take() else { continue };
-                    (retry.event, Some(retry.workspace))
+                    (retry.event, Some((retry.workspace, retry.home)))
                 }
                 recv(receiver) -> event => {
                     let Ok(event) = event else { break };
@@ -254,18 +264,20 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
                 .focused_workspace_idx()
                 .ok()
                 .map(|workspace| (guard.focused_monitor_idx(), workspace));
-            if let Some(expected_workspace) = retry_workspace {
+            if let Some((expected_workspace, home)) = retry_workspace {
+                let foreground = WindowsApi::foreground_window().ok();
                 if workspace_key != Some(expected_workspace)
+                    || guard.is_paused
                     || guard.switcher_active
+                    || guard.workspace_pan.is_some()
                     || WindowsApi::alt_is_down()
-                    || !guard.focused_workspace().is_ok_and(|workspace| {
-                        offscreen_scrolling_focus_event(
-                            event,
-                            workspace,
-                            WindowsApi::foreground_window().ok(),
-                        )
-                        .is_some()
-                    })
+                    || foreground != Some(event.hwnd())
+                    || match home {
+                        Some(target) => guard.inactive_home(event.hwnd()) != Some(target),
+                        None => !guard.focused_workspace().is_ok_and(|workspace| {
+                            offscreen_scrolling_focus_event(event, workspace, foreground).is_some()
+                        }),
+                    }
                 {
                     continue;
                 }
@@ -275,22 +287,24 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
             ) {
                 // Some activations notify the hook before GetForegroundWindow changes.
                 // Keep only the most recent pending activation and check it once.
+                let foreground = WindowsApi::foreground_window().ok();
+                let home = (foreground != Some(event.hwnd()))
+                    .then(|| guard.inactive_home(event.hwnd()))
+                    .flatten();
                 pending = workspace_key
                     .filter(|_| {
                         !guard.is_paused && !guard.switcher_active && !WindowsApi::alt_is_down()
                     })
                     .filter(|_| {
-                        guard.focused_workspace().is_ok_and(|workspace| {
-                            should_retry_scrolling_foreground(
-                                event,
-                                workspace,
-                                WindowsApi::foreground_window().ok(),
-                            )
-                        })
+                        home.is_some()
+                            || guard.focused_workspace().is_ok_and(|workspace| {
+                                should_retry_scrolling_foreground(event, workspace, foreground)
+                            })
                     })
                     .map(|workspace| ForegroundRetry {
                         event,
                         workspace,
+                        home,
                         timer: crossbeam_channel::after(Duration::from_millis(32)),
                     });
             }
@@ -329,21 +343,31 @@ impl WindowManager {
             })
     }
 
-    fn minimized_float_home(&self, hwnd: isize) -> Option<(usize, usize)> {
+    pub(crate) fn inactive_home(&self, hwnd: isize) -> Option<(usize, usize)> {
+        if self.scratchpad.contains(hwnd) {
+            return None;
+        }
+        let (m, w) = self
+            .known_hwnds
+            .get(&hwnd)
+            .copied()
+            .or_else(|| self.minimized_window_origin(hwnd))?;
+        let monitor = self.monitors().get(m)?;
+        (monitor.focused_workspace_idx() != w
+            && owns_event_target(monitor.workspaces().get(w)?, hwnd, true))
+        .then_some((m, w))
+    }
+
+    fn restore_home(&self, hwnd: isize) -> Option<(usize, usize)> {
         if self.known_hwnds.contains_key(&hwnd) || self.scratchpad.contains(hwnd) {
             return None;
         }
-        self.minimized_window_origin(hwnd).filter(|&(m, w)| {
-            self.monitors()[m].workspaces()[w]
-                .minimized_origins
-                .get(&hwnd)
-                == Some(&MinimizedOrigin::Floating)
-        })
+        self.minimized_window_origin(hwnd)
     }
 
-    // Do not select this window just because its process requested Show.
-    // Return whether the restored float needs to be cloaked on an inactive desk.
-    fn reattach_background_float(
+    // A restore can arrive before the shell commits the real foreground. Put
+    // the window back without moving focus or exposing a background stack.
+    fn reattach_background_window(
         &mut self,
         window: Window,
         (m, w): (usize, usize),
@@ -351,11 +375,22 @@ impl WindowManager {
         let monitor = self.monitors_mut().get_mut(m)?;
         let inactive = monitor.focused_workspace_idx() != w;
         let home = monitor.workspaces_mut().get_mut(w)?;
-        if home.minimized_origins.get(&window.hwnd) != Some(&MinimizedOrigin::Floating) {
-            return None;
-        }
+        let origin = *home.minimized_origins.get(&window.hwnd)?;
         if !home.contains_window(window.hwnd) {
-            home.floating_windows_mut().push_back(window);
+            match origin {
+                MinimizedOrigin::Floating => home.floating_windows_mut().push_back(window),
+                MinimizedOrigin::Tiling(_) => {
+                    let previous = home.focused_container().map(|c| c.id.clone());
+                    if !home.restore_tile_slot(window, !inactive) {
+                        home.new_container_for_window(window);
+                    }
+                    if let Some(idx) =
+                        previous.and_then(|id| home.containers().iter().position(|c| c.id == id))
+                    {
+                        home.focus_container(idx);
+                    }
+                }
+            }
         }
         self.forget_minimized_window(window.hwnd);
         Some(inactive)
@@ -553,8 +588,18 @@ impl WindowManager {
                     self.scratchpad.forget(hwnd)
                 }
                 WindowManagerEvent::Hide(..) if !event.window().is_visible() => {
-                    self.scratchpad.forget(hwnd);
-                    self.forget_minimized_window(hwnd);
+                    let before = State::from(self.as_ref());
+                    self.close_pad_to_tray(hwnd);
+                    notify_subscribers(
+                        Notification {
+                            event: NotificationEvent::WindowManager(event),
+                            state: self.as_ref().into(),
+                        },
+                        before.has_been_modified(self.as_ref()),
+                    )?;
+                    border_manager::send_notification(None);
+                    transparency_manager::send_notification();
+                    return Ok(());
                 }
                 WindowManagerEvent::Minimize(..)
                     if !crate::monitor_reconciliator::display_change_in_progress(
@@ -656,7 +701,11 @@ impl WindowManager {
 
         // Windows may send the restore notification before committing the selection.
         // Do not let Show attach that window to the workspace the switcher opened on.
-        if self.switcher_active
+        if (self.switcher_active
+            || matches!(
+                event,
+                WindowManagerEvent::Show(WinEvent::ObjectNameChange, _)
+            ))
             && matches!(
                 event,
                 WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
@@ -666,22 +715,25 @@ impl WindowManager {
             return Ok(());
         }
 
-        // A minimized float is detached from the live ring, not from its desk.
-        // Resolve it before generic Show can apply first-placement/tiling rules.
-        let float_home = if !switcher_selected
-            && (native_foreground
-                || matches!(
-                    event,
-                    WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
-                )) {
-            self.minimized_float_home(hwnd)
+        // Resolve ownership before either new-window placement or popup admission.
+        let activation = activation_event(event);
+        let restore_home = if !switcher_selected && activation {
+            self.restore_home(hwnd).filter(|&(m, w)| {
+                // Same-desk tile restoration already has a placement path below.
+                self.monitors()[m].focused_workspace_idx() != w
+                    || self.monitors()[m].workspaces()[w]
+                        .minimized_origins
+                        .get(&hwnd)
+                        == Some(&MinimizedOrigin::Floating)
+            })
         } else {
             None
         };
-        if float_home.is_some()
+        if restore_home.is_some()
             && (self.switcher_active
                 || !WindowsApi::is_window(hwnd)
-                || event.window().is_miminized()
+                || (event.window().is_miminized()
+                    && WindowsApi::foreground_window().ok() != Some(hwnd))
                 || !event.window().is_visible()
                 || crate::animation::transition::is_exiting(hwnd)
                 || crate::animation::transition::is_passive_departure(hwnd))
@@ -723,7 +775,8 @@ impl WindowManager {
                     event,
                     WindowManagerEvent::Destroy(..) | WindowManagerEvent::Minimize(..)
                 )))
-            || float_home.is_some()
+            || (inactive_owner && activation)
+            || restore_home.is_some()
             || scroll_current_workspace
             || event.window().should_manage(Some(event), &mut rule_debug)?
             || (self.known_hwnds.contains_key(&hwnd) && crate::native_fullscreen::active(hwnd));
@@ -735,20 +788,19 @@ impl WindowManager {
         // All event handlers below this point should only be processed if the event is
         // related to a window that should be managed by the WindowManager.
         if !should_manage {
-            // An untracked popup can take foreground without ever entering
-            // the managed rings. Handle its lifetime before this early return.
-            if native_foreground
-                || (matches!(
-                    event,
-                    WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
-                ) && WindowsApi::foreground_window().ok() == Some(hwnd))
-                || (matches!(
-                    event,
-                    WindowManagerEvent::Hide(..)
-                        | WindowManagerEvent::Destroy(..)
-                        | WindowManagerEvent::Minimize(..)
-                        | WindowManagerEvent::Cloak(..)
-                ) && self.float_layer.yielded_to(hwnd))
+            if activation
+                && known_owner.is_none()
+                && !self.scratchpad.contains(hwnd)
+                && self.minimized_window_origin(hwnd).is_none()
+            {
+                self.sync_float_layer_with_popup(Some(hwnd));
+            } else if matches!(
+                event,
+                WindowManagerEvent::Hide(..)
+                    | WindowManagerEvent::Destroy(..)
+                    | WindowManagerEvent::Minimize(..)
+                    | WindowManagerEvent::Cloak(..)
+            ) && self.float_layer.forget_popup(hwnd)
             {
                 self.sync_float_layer();
             }
@@ -865,24 +917,24 @@ impl WindowManager {
         }
         let mut reconciled_focus = false;
 
-        if let Some((m, w)) = float_home
+        if let Some((m, w)) = restore_home
             && WindowsApi::foreground_window().ok() != Some(hwnd)
         {
             // A background restore must not change workspace or take focus.
             // A following real activation will use the normal known-owner path.
-            let Some(inactive) = self.reattach_background_float(event.window(), (m, w)) else {
+            let Some(inactive) = self.reattach_background_window(event.window(), (m, w)) else {
                 return Ok(());
             };
             if inactive {
                 event.window().hide();
             }
             reconciled_focus = true;
-        } else if let Some(target) = switcher_target.or(float_home) {
+        } else if let Some(target) = switcher_target.or(restore_home) {
             self.cancel_workspace_pan()?;
-            let source = if switcher_target.is_some() {
+            let source = if explicit_switch {
                 SelectionSource::Switcher
             } else {
-                SelectionSource::RestoredFloat
+                SelectionSource::Application
             };
             self.perform_reconciliation(event.window(), target, source)?;
             self.forget_minimized_window(event.hwnd());
@@ -924,32 +976,46 @@ impl WindowManager {
             let foreground = WindowsApi::foreground_window().ok();
             let cloaked = window.is_cloaked().unwrap_or_default();
             let passive_departure = crate::animation::transition::is_passive_departure(window.hwnd);
-            if cloaked
+            if !activation
                 || passive_departure
                 || !can_activate_inactive_workspace(foreground, window.hwnd, sliding_out)
             {
                 // Show and uncloak also occur when an application updates a background
                 // window. Only real activation can switch to a different workspace.
-                if !cloaked
-                    && (passive_departure
-                        || !matches!(event, WindowManagerEvent::FocusChange(_, _)))
-                {
+                if !cloaked && !sliding_out && !window.is_miminized() {
                     window.hide();
                 }
                 return Ok(());
             }
 
-            if !matches!(event, WindowManagerEvent::FocusChange(_, _)) {
-                // For another workspace, only the actual activation event is
-                // authoritative; uncloak and show can arrive on their own.
+            // Some applications only send Show/Uncloak when a notification
+            // activates an existing window. It may still be cloaked by us.
+            if self.switcher_active || WindowsApi::alt_is_down() || !window.is_window() {
                 return Ok(());
             }
             self.perform_reconciliation(
                 window,
                 (monitor_idx, workspace_idx),
-                SelectionSource::Background,
+                SelectionSource::Application,
             )?;
             reconciled_focus = true;
+        }
+
+        // Tray applications sometimes publish Show before their main window has
+        // a usable frame. Retry admission on genuine activation, never on a
+        // background focus notification or for a window with an existing home.
+        if native_foreground
+            && !reconciled_focus
+            && !self.switcher_active
+            && known_owner.is_none()
+            && self.minimized_window_origin(hwnd).is_none()
+            && WindowsApi::foreground_window().ok() == Some(hwnd)
+            && self
+                .scratchpad
+                .candidate(event.window(), &rule_debug)
+                .is_some()
+        {
+            event = WindowManagerEvent::Show(WinEvent::ObjectShow, event.window());
         }
 
         // Make sure we have the most recently focused monitor from any event
@@ -1105,8 +1171,7 @@ impl WindowManager {
                 already_moved_window_handles.remove(&window.hwnd);
             }
             WindowManagerEvent::FocusChange(_, _) if reconciled_focus => {}
-            WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
-                if float_home.is_some() && reconciled_focus => {}
+            WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..) if reconciled_focus => {}
             WindowManagerEvent::FocusChange(_, window)
                 if !owns_event_target(self.focused_workspace()?, window.hwnd, false) =>
             {
@@ -1263,8 +1328,10 @@ impl WindowManager {
                             focused_monitor_idx,
                             focused_workspace_idx,
                         );
-                        let automatic = if first_placement
-                            && matches!(event, WindowManagerEvent::Show(..))
+                        let automatic = if matches!(
+                            event,
+                            WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..)
+                        ) && self.minimized_window_origin(window.hwnd).is_none()
                             && self.focused_workspace()?.monocle_container.is_none()
                             && self.focused_workspace()?.maximized_window.is_none()
                         {
@@ -1382,8 +1449,7 @@ impl WindowManager {
                                     }
                                 }
                             }
-                            // A minimized window opened elsewhere follows the usual placement
-                            // rules there. Its old slot cannot be used by a later event.
+                            // A successful placement consumes the old slot exactly once.
                             self.forget_minimized_window(window.hwnd);
 
                             if (self.focused_workspace()?.containers().len() == 1
@@ -1442,6 +1508,7 @@ impl WindowManager {
                 // the workspace is as it was when the user took hold, which is what the
                 // end of a drag is worked out from, with steps or without
                 let pinned = self.pinned_resize(window.hwnd);
+                let snap_width = self.snap_alt_resize_on_release(window.hwnd);
                 let _snapping = self.live_resize_end();
                 let _verify =
                     known_owner.map(|_| crate::windows_api::chromium::AfterResize(window.hwnd));
@@ -1537,8 +1604,8 @@ impl WindowManager {
                 {
                     // If we have moved across the monitors, use that override, otherwise determine
                     // if a move has taken place by ruling out a resize
-                    let (old_position, new_position) =
-                        pinned.unwrap_or((old_position, new_position));
+                    let (old_position, new_position, keep_right) =
+                        pinned.unwrap_or((old_position, new_position, false));
                     let is_move = moved_across_monitors
                         || (pinned.is_none()
                             && new_position.right == old_position.right
@@ -1654,17 +1721,29 @@ impl WindowManager {
                             tile.as_ref(),
                         );
 
+                        let snapped = snap_width
+                            && workspace.snap_scrolling_drag(&old_position, &new_position);
                         for (edge, sizing, by) in
                             crate::live_resize::edges_moved(&old_position, &new_position)
                         {
+                            if snapped
+                                && matches!(
+                                    edge,
+                                    crate::core::OperationDirection::Left
+                                        | crate::core::OperationDirection::Right
+                                )
+                            {
+                                continue;
+                            }
                             self.resize_window(edge, sizing, by, false)?;
                         }
 
                         // Also puts back a window dragged by an edge with no neighbour
                         if new_position.right != old_position.right
                             && self.focused_workspace()?.is_scrolling()
+                            && let Some(space) = self.focused_workspace_mut()?.scrolling.as_mut()
                         {
-                            self.focused_workspace_mut()?.pan_scrolling_within_view(0.0);
+                            space.constrain_resize(keep_right);
                         }
                         if pinned.is_some() || new_position != old_position {
                             self.update_focused_workspace(false, false)?;
@@ -1800,9 +1879,7 @@ impl WindowManager {
         Ok(needs_reconciliation)
     }
 
-    /// When there was an `alt-tab` to a hidden window we need to perform a reconciliation, meaning
-    /// we need to update the focused monitor, workspace, container and window indices to the ones
-    /// corresponding to the window the user just alt-tabbed into.
+    /// Restore the owning monitor, workspace and slot for shell and application activations.
     fn perform_reconciliation(
         &mut self,
         window: Window,
@@ -1937,6 +2014,39 @@ mod switcher_workspace_tests {
     use crate::workspace::{MinimizedOrigin, Workspace};
 
     #[test]
+    fn notification_activation_requires_the_real_window_and_excludes_title_updates() {
+        let win = Window::from(-3);
+        for event in [
+            WindowManagerEvent::FocusChange(WinEvent::SystemForeground, win),
+            WindowManagerEvent::FocusChange(WinEvent::ObjectFocus, win),
+            WindowManagerEvent::Show(WinEvent::ObjectShow, win),
+            WindowManagerEvent::Show(WinEvent::SystemMinimizeEnd, win),
+            WindowManagerEvent::Uncloak(WinEvent::ObjectUncloaked, win),
+        ] {
+            assert!(super::activation_event(event));
+            assert!(super::can_activate_inactive_workspace(
+                Some(-3),
+                event.hwnd(),
+                false
+            ));
+            assert!(!super::can_activate_inactive_workspace(
+                Some(-7),
+                event.hwnd(),
+                false
+            ));
+            assert!(!super::can_activate_inactive_workspace(
+                Some(-3),
+                event.hwnd(),
+                true
+            ));
+        }
+        assert!(!super::activation_event(WindowManagerEvent::Show(
+            WinEvent::ObjectNameChange,
+            win
+        )));
+    }
+
+    #[test]
     fn background_restore_stays_on_original_desk_without_stealing_focus() {
         let socket = std::path::PathBuf::from(format!("fo-{}.sock", uuid::Uuid::new_v4()));
         let (_, rx) = crossbeam_channel::bounded(1);
@@ -1958,19 +2068,46 @@ mod switcher_workspace_tests {
             .minimized_origins
             .insert(-6, MinimizedOrigin::Tiling(0));
         wm.monitors_mut().push_back(m);
-        assert_eq!(wm.minimized_float_home(-5), Some((0, 0)));
-        assert_eq!(wm.minimized_float_home(-6), None);
-        assert_eq!(wm.reattach_background_float(Window::from(-5), (0, 1)), None);
+        assert_eq!(wm.restore_home(-5), Some((0, 0)));
+        assert_eq!(wm.restore_home(-6), Some((0, 0)));
+        assert_eq!(wm.inactive_home(-6), Some((0, 0)));
         assert_eq!(
-            wm.reattach_background_float(Window::from(-5), (0, 0)),
+            wm.reattach_background_window(Window::from(-5), (0, 1)),
+            None
+        );
+        assert_eq!(
+            wm.reattach_background_window(Window::from(-5), (0, 0)),
             Some(true)
         );
-        assert_eq!(wm.reattach_background_float(Window::from(-5), (0, 0)), None);
-        assert_eq!(wm.minimized_float_home(-5), None);
+        assert_eq!(
+            wm.reattach_background_window(Window::from(-5), (0, 0)),
+            None
+        );
+        assert_eq!(wm.restore_home(-5), None);
         assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
         assert!(!wm.focused_workspace().unwrap().contains_window(-5));
         assert_eq!(wm.monitors()[0].workspaces()[0].floating_windows().len(), 1);
         assert_eq!(wm.minimized_window_origin(-6), Some((0, 0)));
+        assert_eq!(
+            wm.reattach_background_window(Window::from(-6), (0, 0)),
+            Some(true)
+        );
+        assert_eq!(
+            wm.reattach_background_window(Window::from(-6), (0, 0)),
+            None
+        );
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
+        assert!(!wm.focused_workspace().unwrap().contains_window(-6));
+        assert!(
+            wm.monitors()[0].workspaces()[0]
+                .container_idx_for_window(-6)
+                .is_some()
+        );
+        assert_eq!(wm.minimized_window_origin(-6), None);
+        wm.known_hwnds.insert(-6, (0, 0));
+        assert_eq!(wm.inactive_home(-6), Some((0, 0)));
+        wm.known_hwnds.insert(-7, (0, 0));
+        assert_eq!(wm.inactive_home(-7), None);
         drop(wm);
         std::fs::remove_file(socket).unwrap();
     }

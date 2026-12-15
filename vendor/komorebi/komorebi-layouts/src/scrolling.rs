@@ -214,6 +214,48 @@ pub fn resize(
         return;
     };
 
+    let resized = ((width + change).round() as i32).max(MINIMUM_COLUMN_WIDTH);
+    set_width_at_edge(space, id, direction, ColumnWidth::Fixed(resized));
+}
+
+/// Commit a nearby width once, preserving the opposite edge. When this returns
+/// false the caller applies the original unconstrained mouse deltas as usual.
+pub fn snap_drag_width(
+    space: &mut ScrollingSpace<String>,
+    id: &String,
+    from: &Rect,
+    to: &Rect,
+) -> bool {
+    let Some(width) = space.nearby_width(id, to.right - from.right, MINIMUM_COLUMN_WIDTH) else {
+        return false;
+    };
+    let left_delta = to.left - from.left;
+    let right_delta = left_delta + to.right - from.right;
+    let edge = if left_delta.abs() > right_delta.abs() {
+        OperationDirection::Left
+    } else {
+        OperationDirection::Right
+    };
+    // The press can target a tile that did not have focus before the drag.
+    space.focus(id);
+    set_width_at_edge(space, id, edge, width);
+    // Anchoring to a right edge inside the viewport can put the snapped
+    // column partly off the left edge, especially at full width.
+    if let Some(x) = space.active_x() {
+        let gap = f64::from(space.options().gaps);
+        if x < gap {
+            space.pan_within_view(gap - x);
+        }
+    }
+    true
+}
+
+fn set_width_at_edge(
+    space: &mut ScrollingSpace<String>,
+    id: &String,
+    direction: OperationDirection,
+    width: ColumnWidth,
+) {
     // a column grows to the right, from its left edge, unless it is its left edge that is
     // moved: that one is to be where it is moved to, and its right edge where it was
     let left_edge = matches!(direction, OperationDirection::Left) && space.active_id() == Some(id);
@@ -226,8 +268,7 @@ pub fn resize(
     };
     let before = left_edge.then(|| right_edge(space)).flatten();
 
-    let resized = ((width + change).round() as i32).max(MINIMUM_COLUMN_WIDTH);
-    space.set_width(id, ColumnWidth::Fixed(resized));
+    space.set_width(id, width);
 
     // a column that is made wider than the room it has is brought into view, which moves the
     // strip already: what is left to put back is where its right edge has got to, and not

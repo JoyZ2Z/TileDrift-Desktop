@@ -569,6 +569,10 @@ impl Workspace {
     }
 
     pub(crate) fn restore_minimized_tile(&mut self, window: Window) -> bool {
+        self.restore_tile_slot(window, true)
+    }
+
+    pub(crate) fn restore_tile_slot(&mut self, window: Window, visible: bool) -> bool {
         if !self.minimized_tiles.contains(window.hwnd) || self.contains_window(window.hwnd) {
             return false;
         }
@@ -588,11 +592,17 @@ impl Workspace {
 
         if let Some(idx) = locate(&slot.container) {
             let container = &mut self.containers_mut()[idx];
+            let previous = container.focused_window_idx();
             let index = slot.window_index.min(container.windows().len());
             container.windows_mut().insert(index, window);
-            container.focus_window(index);
-            container.load_focused_window();
-            self.focus_container(idx);
+            if visible {
+                container.focus_window(index);
+                container.load_focused_window();
+                self.focus_container(idx);
+            } else {
+                // Never expose a background stack to the desktop that received Show.
+                container.focus_window(previous + usize::from(index <= previous));
+            }
         } else {
             let mut insertion = after
                 .iter()
@@ -764,16 +774,28 @@ impl Workspace {
 
         // Windows owns the dragged HWND until release. Lay out its neighbours
         // against the real edge, even if normal fit/centering moved the strip.
-        if let Some((hwnd, actual_left)) = crate::live_resize::resize_preview_anchor()
+        if let Some((hwnd, actual)) = crate::live_resize::resize_preview_anchor()
             && let Some(idx) = self.container_idx_for_window(hwnd)
             && let Some(placement) = placements.get(idx)
         {
-            let tile_left =
-                placement.rect.left + self.globals.border_offset + self.globals.border_width;
-            if tile_left != actual_left {
+            let border = self.globals.border_offset + self.globals.border_width;
+            if placement.rect.left + border != actual.left
+                || placement.rect.right - border * 2 != actual.right
+            {
                 // Preview coordinates do not feed the committed Scrolling model.
                 let mut preview = space.clone();
-                preview.pan_by(f64::from(actual_left - tile_left));
+                if placement.rect.right - border * 2 != actual.right {
+                    let id = &self.containers()[idx].id;
+                    preview.set_width_limits(id, None, None);
+                    preview.set_width(
+                        id,
+                        ColumnWidth::Fixed(actual.right + (container_padding + border) * 2),
+                    );
+                }
+                let preview_left = scrolling::place(&preview, work_area, container_padding)
+                    .get(idx)
+                    .map_or(placement.rect.left, |tile| tile.rect.left);
+                preview.pan_by(f64::from(actual.left - preview_left - border));
                 return scrolling::place(&preview, work_area, container_padding);
             }
         }
@@ -1162,18 +1184,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn resize_reaches_strip_end(&mut self) -> bool {
-        if !self.is_scrolling() {
-            return false;
-        }
-        let Some(space) = self.scrolling.as_mut() else {
-            return false;
-        };
-        let old = space.view_offset();
-        space.pan_within_view(0.);
-        (space.view_offset() - old).abs() > 0.5
-    }
-
     pub(crate) fn pan_scrolling_within_view(&mut self, dx: f64) {
         if let Some(space) = self.scrolling.as_mut() {
             space.pan_within_view(dx);
@@ -1267,6 +1277,18 @@ impl Workspace {
         {
             space.center_column();
         }
+    }
+
+    pub(crate) fn snap_scrolling_drag(&mut self, from: &Rect, to: &Rect) -> bool {
+        if from.right == to.right || !self.is_scrolling() {
+            return false;
+        }
+        let Some(id) = self.focused_container().map(|c| c.id.clone()) else {
+            return false;
+        };
+        self.scrolling
+            .as_mut()
+            .is_some_and(|space| scrolling::snap_drag_width(space, &id, from, to))
     }
 
     /// Make the focused column wider or narrower with the horizontal edges, and the focused window
@@ -1462,6 +1484,25 @@ mod tests {
     }
 
     #[test]
+    fn background_restore_keeps_the_stack_and_workspace_selection() {
+        let mut ws = workspace(2, 3);
+        ws.layout = Layout::Default(DefaultLayout::VerticalStack);
+        let previous = ws.container_ids();
+        ws.containers_mut()[1]
+            .windows_mut()
+            .push_front(Window::from(-44));
+        ws.remember_minimized_window(-44);
+        ws.containers_mut()[1].windows_mut().pop_front();
+        ws.focus_container(2);
+        assert!(ws.restore_tile_slot(Window::from(-44), false));
+        assert_eq!(ws.container_ids(), previous);
+        assert_eq!(ws.focused_container_idx(), 2);
+        assert_eq!(hwnds(&ws), [1, 2, 3]);
+        assert_eq!(ws.containers()[1].windows()[0].hwnd, -44);
+        assert!(!ws.restore_tile_slot(Window::from(-44), false));
+    }
+
+    #[test]
     fn restored_tile_rejoins_the_same_stack_without_creating_a_column() {
         let mut ws = workspace(2, 3);
         ws.layout = Layout::Default(DefaultLayout::VerticalStack);
@@ -1643,12 +1684,312 @@ mod tests {
     }
 
     #[test]
+    fn native_alt_drag_keeps_the_right_end_of_the_strip_against_the_viewport() {
+        use crate::live_resize::{Snapping, resize_drag_edge};
+
+        let mut ws = workspace(2, 3);
+        ws.focus_container(2);
+        ws.layout_scrolling(&AREA, 7);
+        ws.pan_scrolling_within_view(-10_000.0);
+        ws.focus_container(1);
+        let full = ws.layout_scrolling(&AREA, 7);
+        assert_eq!(
+            full[2].rect.left + full[2].rect.right,
+            AREA.left + AREA.right - 7
+        );
+        assert_eq!(resize_drag_edge(&ws, 2, 2), 2);
+        assert_eq!(resize_drag_edge(&ws, 2, 8), 2);
+        assert_eq!(resize_drag_edge(&ws, 2, 1), 1);
+        assert_eq!(resize_drag_edge(&ws, 3, 2), 2);
+
+        let shrunk = Rect {
+            left: full[1].rect.left + 180,
+            right: full[1].rect.right - 180,
+            ..full[1].rect
+        };
+        {
+            let _resize = Snapping::for_drag(2, shrunk);
+            let frame = ws.layout_scrolling(&AREA, 7);
+            assert_eq!(frame[1].rect, shrunk);
+            assert_eq!(frame[2].rect, full[2].rect);
+            assert_eq!(frame[0].rect.left + frame[0].rect.right + 14, shrunk.left);
+        }
+
+        ws.pan_scrolling_within_view(10_000.0);
+        ws.layout_scrolling(&AREA, 7);
+        assert_eq!(resize_drag_edge(&ws, 2, 2), 2);
+    }
+
+    #[test]
+    fn native_drag_preview_lays_out_both_neighbours_at_the_real_window_edges() {
+        let mut ws = workspace(2, 3);
+        ws.focus_container(1);
+        let before = ws.layout_scrolling(&AREA, 7);
+        let actual = Rect {
+            left: 430,
+            right: 355,
+            ..before[1].rect
+        };
+        {
+            let _preview = crate::live_resize::Snapping::for_drag(2, actual);
+            let frame = ws.layout_scrolling(&AREA, 7);
+            assert_eq!(frame[1].rect, actual);
+            assert_eq!(frame[0].rect.left + frame[0].rect.right + 14, actual.left);
+            assert_eq!(frame[2].rect.left, actual.left + actual.right + 14);
+        }
+        assert_eq!(ws.layout_scrolling(&AREA, 7)[1].rect, before[1].rect);
+    }
+
+    #[test]
+    fn alt_drag_commits_presets_on_either_edge_without_resizing_neighbours() {
+        for goal in [400, 600, 800, 1200] {
+            for offset in [-24_i32, 19] {
+                for left in [true, false] {
+                    let mut ws = workspace(2, 6);
+                    ws.focus_container(2);
+                    // Approach each stop from the same side as the release.
+                    // The full-width stop can only be approached from below.
+                    if goal == 1200 && offset > 0 {
+                        continue;
+                    }
+                    ws.layout_scrolling(&AREA, 7);
+                    let start = goal + offset.signum() * 120;
+                    let id = ws.containers()[2].id.clone();
+                    ws.scrolling
+                        .as_mut()
+                        .unwrap()
+                        .set_width(&id, ColumnWidth::Fixed(start));
+                    let initial = ws.layout_scrolling(&AREA, 7);
+                    let from = initial[2].rect;
+                    let delta = goal + offset - start;
+                    let to = Rect {
+                        left: from.left - if left { delta } else { 0 },
+                        right: from.right + delta,
+                        ..from
+                    };
+                    assert!(ws.snap_scrolling_drag(&from, &to));
+                    ws.pan_scrolling_within_view(0.0);
+                    let after = ws.layout_scrolling(&AREA, 7);
+                    for (i, p) in after.iter().enumerate() {
+                        assert_eq!(p.rect.right, if i == 2 { goal - 14 } else { 586 });
+                    }
+                    let col = after[2].rect;
+                    assert!(
+                        col.left >= AREA.left && col.left + col.right <= AREA.left + AREA.right
+                    );
+                    assert_eq!(ws.focused_container_idx(), 2);
+                    // Proportions survive a change of monitor, including its padding.
+                    let larger = Rect {
+                        right: 1800,
+                        ..AREA
+                    };
+                    assert_eq!(
+                        ws.layout_scrolling(&larger, 7)[2].rect.right,
+                        goal * 3 / 2 - 14
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alt_drag_can_leave_every_stop_one_pixel_at_a_time_without_a_dead_zone() {
+        let area = Rect {
+            right: 3112,
+            ..AREA
+        };
+        let mut ws = workspace(2, 4);
+        ws.focus_container(1);
+        ws.layout_scrolling(&area, 7);
+        let id = ws.containers()[1].id.clone();
+        let space = ws.scrolling.as_mut().unwrap();
+        for goal in [1037, 1556, 2075, 3112] {
+            for sign in [-1, 1] {
+                if sign > 0 && goal == 3112 {
+                    continue;
+                }
+                space.set_width(&id, ColumnWidth::Fixed(goal));
+                for pixels in 1..=95 {
+                    assert_eq!(space.nearby_width(&id, sign * pixels, 100), None);
+                }
+                // Fine adjustment stays possible when the next press is
+                // already inside the radius, even moving towards the stop.
+                space.set_width(&id, ColumnWidth::Fixed(goal + sign * 20));
+                assert_eq!(space.nearby_width(&id, -sign, 100), None);
+                space.set_width(&id, ColumnWidth::Fixed(goal + sign * 150));
+                assert!(space.nearby_width(&id, -sign * 57, 100).is_some());
+                assert!(space.nearby_width(&id, -sign * 150, 100).is_some());
+                assert_eq!(space.nearby_width(&id, -sign * 151, 100), None);
+            }
+        }
+    }
+
+    #[test]
+    fn short_strip_keeps_the_grabbed_outer_border_without_stretching_a_neighbour() {
+        for right in [false, true] {
+            let mut ws = workspace(2, 2);
+            let i = usize::from(right);
+            ws.focus_container(i);
+            let before = ws.layout_scrolling(&AREA, 7);
+            let edge = if right {
+                OperationDirection::Left
+            } else {
+                OperationDirection::Right
+            };
+            ws.resize_scrolling_column(edge, Sizing::Decrease, 200);
+            ws.scrolling.as_mut().unwrap().constrain_resize(right);
+            let frame = ws.layout_scrolling(&AREA, 7);
+            assert_eq!(frame[1 - i].rect.right, before[1 - i].rect.right);
+            assert_eq!(frame[i].rect.right, before[i].rect.right - 100);
+            assert_eq!(
+                frame[0].rect.left + frame[0].rect.right + 14,
+                frame[1].rect.left
+            );
+            if right {
+                assert_eq!(
+                    frame[1].rect.left + frame[1].rect.right,
+                    AREA.left + AREA.right - 7
+                );
+            } else {
+                assert_eq!(frame[0].rect.left, AREA.left + 7);
+            }
+        }
+    }
+
+    #[test]
+    fn alt_drag_respects_constraints_and_skips_free_vertical_or_cancelled_drags() {
+        let mut ws = workspace(2, 3);
+        ws.focus_container(0);
+        let from = ws.layout_scrolling(&AREA, 0)[0].rect;
+        let id = ws.containers()[0].id.clone();
+        let space = ws.scrolling.as_mut().unwrap();
+        space.set_width_limits(&id, Some(410), Some(795));
+        for width in [411, 790, 563, 637, 700, 1020] {
+            assert!(!ws.snap_scrolling_drag(
+                &from,
+                &Rect {
+                    right: width,
+                    ..from
+                }
+            ));
+        }
+        assert!(!ws.snap_scrolling_drag(&from, &from));
+        assert!(!ws.snap_scrolling_drag(
+            &from,
+            &Rect {
+                bottom: 300,
+                ..from
+            }
+        ));
+        assert_eq!(
+            ws.scrolling.as_ref().unwrap().column_width(&id),
+            Some(600.0)
+        );
+        // A regular edge drag has no magnetic region, even one pixel from a stop.
+        ws.resize_scrolling_column(OperationDirection::Right, Sizing::Decrease, 2);
+        assert_eq!(
+            ws.scrolling.as_ref().unwrap().column_width(&id),
+            Some(599.0)
+        );
+        ws.layout = Layout::Default(DefaultLayout::BSP);
+        assert!(!ws.snap_scrolling_drag(&from, &Rect { right: 601, ..from }));
+        let mut single = workspace(1, 1);
+        let from = single.layout_scrolling(&AREA, 0)[0].rect;
+        assert!(!single.snap_scrolling_drag(&from, &Rect { right: 605, ..from }));
+    }
+
+    #[test]
+    fn alt_drag_can_leave_full_width_and_return_to_exact_half() {
+        let area = Rect {
+            right: 3112,
+            ..AREA
+        };
+        let mut ws = workspace(2, 3);
+        ws.focus_container(1);
+        ws.layout_scrolling(&area, 7);
+        ws.toggle_scrolling_full_width();
+        let full = ws.layout_scrolling(&area, 7)[1].rect;
+        assert_eq!(full.right, 3098);
+        let target = |width| Rect {
+            left: full.left + full.right - width,
+            right: width,
+            ..full
+        };
+        assert!(!ws.snap_scrolling_drag(&full, &target(1542 + 94)));
+        assert!(ws.snap_scrolling_drag(&full, &target(1542 + 93)));
+        ws.pan_scrolling_within_view(0.0);
+        let pair = ws.layout_scrolling(&area, 7);
+        assert_eq!(pair[1].rect, target(1542));
+        assert_eq!(pair[0].rect.left, area.left + 7);
+    }
+
+    #[test]
+    fn alt_drag_changes_one_shared_column_without_resetting_its_split() {
+        let mut ws = workspace(2, 4);
+        ws.focus_container(0);
+        ws.layout_scrolling(&AREA, 0);
+        ws.consume_scrolling(OperationDirection::Right);
+        ws.focus_container(1);
+        ws.layout_scrolling(&AREA, 0);
+        ws.resize_scrolling_column(OperationDirection::Up, Sizing::Increase, 70);
+        let before = ws.layout_scrolling(&AREA, 0);
+        let from = before[1].rect;
+        assert!(!ws.snap_scrolling_drag(&from, &Rect { right: 812, ..from }));
+        assert!(ws.snap_scrolling_drag(&from, &Rect { right: 788, ..from }));
+        let after = ws.layout_scrolling(&AREA, 0);
+        for i in 0..2 {
+            assert_eq!(after[i].rect.right, 800);
+            assert_eq!(after[i].rect.bottom, before[i].rect.bottom);
+        }
+        assert_eq!(after[2].rect.right, before[2].rect.right);
+    }
+
+    #[test]
+    fn alt_drag_keeps_right_edge_and_fits_two_complementary_columns() {
+        let mut ws = workspace(2, 4);
+        ws.focus_container(1);
+        let area = Rect {
+            right: 3112,
+            ..AREA
+        };
+        let from = ws.layout_scrolling(&area, 7)[1].rect;
+        let to = Rect {
+            left: from.left - 500,
+            right: from.right + 500,
+            ..from
+        };
+        assert!(ws.snap_scrolling_drag(&from, &to));
+        let right = ws.layout_scrolling(&area, 7)[1].rect;
+        assert_eq!(right.left + right.right, area.left + area.right - 7);
+        ws.focus_container(0);
+        let from = ws.layout_scrolling(&area, 7)[0].rect;
+        assert!(ws.snap_scrolling_drag(
+            &from,
+            &Rect {
+                right: 1024,
+                ..from
+            }
+        ));
+        ws.pan_scrolling_within_view(0.0);
+        let pair = ws.layout_scrolling(&area, 7);
+        assert_eq!(pair[0].rect.left, area.left + 7);
+        assert_eq!(
+            pair[0].rect.left + pair[0].rect.right + 14,
+            pair[1].rect.left
+        );
+        assert_eq!(
+            pair[1].rect.left + pair[1].rect.right,
+            area.left + area.right - 7
+        );
+    }
+
+    #[test]
     fn shrinking_second_column_during_drag_cannot_uncover_the_start_of_the_strip() {
         let mut ws = workspace(2, 6);
         ws.focus_container(1);
         let before = ws.layout_scrolling(&AREA, 0);
         ws.resize_scrolling_column(OperationDirection::Left, Sizing::Decrease, 532);
-        assert!(ws.resize_reaches_strip_end());
+        ws.pan_scrolling_within_view(0.);
         let _step = crate::live_resize::Snapping::new(true);
         let frame = ws.layout_scrolling(&AREA, 0);
         assert_eq!(frame[0].rect.left, AREA.left);
@@ -1693,7 +2034,13 @@ mod tests {
         let normal = workspace.layout_scrolling(&AREA, 3);
         let actual_left = normal[1].rect.left + 438;
         let preview = {
-            let _resize = crate::live_resize::Snapping::for_drag(2, actual_left);
+            let _resize = crate::live_resize::Snapping::for_drag(
+                2,
+                Rect {
+                    left: actual_left,
+                    ..normal[1].rect
+                },
+            );
             workspace.layout_scrolling(&AREA, 3)
         };
 

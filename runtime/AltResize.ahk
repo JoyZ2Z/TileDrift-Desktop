@@ -5,6 +5,7 @@ ListLines False
 KeyHistory 0
 CoordMode "Mouse", "Screen"
 SetWinDelay -1
+A_MenuMaskKey := "vkE8"
 
 ; Restrict the binding to the daemon started from our own directory.
 ; A stale script cannot take shortcuts from another installation.
@@ -30,17 +31,10 @@ Managed(id, list) {
     return id && RegExMatch(list, "(?:\[|,)\s*" id "\s*(?:,|\])")
 }
 
-; Outer drags in Scrolling use the inside edge. A full-height column
-; has no vertical split, so its corners also resize horizontally.
-InsideEdge(side, l, r, ml, mr, fullHeight) {
-    if !Mod(side,3) || l < ml-2 || r > mr+2 || r <= l
-        return side
-    nearLeft := l-ml <= 24
-    nearRight := mr-r <= 24
-    if (nearLeft = nearRight) || r-l >= mr-ml-32
-        return side
-    vertical := fullHeight ? 0 : side-Mod(side,3)
-    return vertical + (nearRight ? 1 : 2)
+; Keep the original grip. Only the manager knows which column or strip
+; boundary is reached. Here we only wait for a focus pan to finish.
+ReadyForResize(l, r, ml, mr) {
+    return (l >= ml-2 && r <= mr+2) || r-l >= mr-ml
 }
 
 IsHeld(job) {
@@ -51,7 +45,7 @@ IsHeld(job) {
 ; Do not start a native drag against a stale screen rectangle while the
 ; newly activated column is still animating into view.
 ResolveEdge(job, activating) {
-    if !Mod(job.side,3)
+    if !activating || !Mod(job.side,3)
         return job.side
     bounds := Buffer(16,0), info := Buffer(40,0)
     NumPut("uint",40,info)
@@ -65,8 +59,8 @@ ResolveEdge(job, activating) {
         if DllCall("dwmapi\DwmGetWindowAttribute","ptr",job.id,"uint",9,"ptr",bounds,"uint",16)
             return job.side
         l := NumGet(bounds,0,"int"), r := NumGet(bounds,8,"int")
-        if !activating || (l >= ml-2 && r <= mr+2) || r-l >= mr-ml
-            break
+        if ReadyForResize(l,r,ml,mr)
+            return job.side
         if scroll = -1
             scroll := IsScrolling()
         if !scroll
@@ -75,23 +69,23 @@ ResolveEdge(job, activating) {
             return 0
         Sleep 8
     }
-    full := Abs(NumGet(bounds,4,"int")-NumGet(info,24,"int"))<=36
-         && Abs(NumGet(bounds,12,"int")-NumGet(info,32,"int"))<=36
-    side := InsideEdge(job.side,l,r,ml,mr,full)
-    if side = job.side
-        return side
-    if scroll = -1
-        scroll := IsScrolling()
-    return scroll ? side : job.side
 }
 
-; Verify the live layout once, only on a flush horizontal edge.
+; Only a partly off-screen window being activated needs this extra query.
 IsScrolling() {
     return DeskQuery("FocusedWorkspaceLayout") = "Scrolling"
 }
 
 ; A failed query must be distinguishable from workspace index zero.
 DeskQuery(field) {
+    return DeskRequest('{"type":"Query","content":"' field '"}')
+}
+
+ColumnRequest(id, side) {
+    return '{"type":"DragColumn","content":[' id ',' side ']}'
+}
+
+DeskRequest(request, drag := false) {
     path := EnvGet("LOCALAPPDATA") "\komorebi\komorebi.sock"
     if StrPut(path, "UTF-8") > 108
         return ""
@@ -108,18 +102,66 @@ DeskQuery(field) {
         StrPut(path, addr.Ptr + 2, 108, "UTF-8")
         if DllCall("Ws2_32\connect", "ptr",s, "ptr",addr, "int",110)
             return ""
-        if DllCall("Ws2_32\setsockopt", "ptr",s, "int",0xffff, "int",0x1006, "int*",45, "int",4)
+        if DllCall("Ws2_32\setsockopt", "ptr",s, "int",0xffff, "int",0x1006, "int*",drag ? 300 : 45, "int",4)
             return ""
-        q := '{"type":"Query","content":"' field '"}' . chr(10)
         data := Buffer(128, 0)
-        n := StrPut(q, data, "UTF-8")-1
+        n := StrPut(request chr(10), data, "UTF-8")-1
         if DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") != n
             return ""
+        if drag {
+            reply := ColumnReply(s, data)
+            if reply != 1
+                return false
+            ; Never switch to native sizing halfway through a failed stream.
+            FollowColumn(s, data, drag)
+            return true
+        }
         DllCall("Ws2_32\shutdown","ptr",s,"int",1)
         count := DllCall("Ws2_32\recv", "ptr",s, "ptr",data, "int",127, "int",0, "int")
         return count>0 ? Trim(StrGet(data,count,"UTF-8"), " " chr(10) chr(13)) : ""
     } finally {
         DllCall("Ws2_32\closesocket","ptr",s)
+    }
+}
+
+ColumnReply(s, data) {
+    if DllCall("Ws2_32\recv", "ptr",s, "ptr",data, "int",1, "int",0, "int") != 1
+        return 0
+    return NumGet(data, 0, "uchar") - Ord("0")
+}
+
+ColumnFrame(job, x, y, phase := 0) {
+    return "[" phase "," (x-job.x) "," (y-job.y) "]"
+}
+
+; The manager acknowledges each frame before we sample again. A busy app
+; cannot queue a trail of stale mouse positions. No timer runs while idle.
+FollowColumn(s, data, job) {
+    global sizing
+    x := job.x, y := job.y, last := A_TickCount, retry := false
+    loop {
+        cancel := GetKeyState("Escape","P")
+        done := cancel || !sizing || !GetKeyState("LButton","P") || !WinActive(job.win)
+        if job.HasOwnProp("released") {
+            mx := job.released.x, my := job.released.y
+        } else {
+            MouseGetPos &mx, &my
+        }
+        if !done && !retry && mx = x && my = y && A_TickCount-last < 2000 {
+            Sleep 8
+            continue
+        }
+        x := mx, y := my
+        frame := ColumnFrame(job, x, y, cancel ? 2 : done ? 1 : 0)
+        n := StrPut(frame chr(10), data, "UTF-8") - 1
+        if DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") != n || done
+            return
+        last := A_TickCount
+        reply := ColumnReply(s, data)
+        if reply != 1 && reply != 2
+            return
+        retry := reply = 2
+        Sleep 8
     }
 }
 
@@ -139,7 +181,7 @@ CanResize() {
         side := ResizeSide(x-l, y-t, w, h)
         if !side || !Managed(id, FileRead(EnvGet("LOCALAPPDATA") "\komorebi\komorebi.hwnd.json"))
             return false
-        target := {id:id,win:win, side:side, pos:((y & 65535)<<16) | (x & 65535)}
+        target := {id:id,win:win, side:side, x:x, y:y, pos:((y & 65535)<<16) | (x & 65535)}
         return true
     }
     return false
@@ -161,7 +203,24 @@ CanResize() {
         side := ResolveEdge(job, activating)
         if !side || !IsHeld(job)
             return
-        sizing := true
+        sizing := job
+        ; Only a rejected column request may start a Windows sizing loop.
+        ; After the manager accepts, it is the only writer through button-up.
+        if Mod(side, 3) && DeskRequest(ColumnRequest(job.id, side), job) {
+            sizing := false
+            return
+        }
+        if !sizing || !IsHeld(job) {
+            sizing := false
+            return
+        }
+        edge := DeskRequest('{"type":"ResizeDragEdge","content":[' job.id ',' side ']}')
+        if IsInteger(edge)
+            side := Integer(edge)
+        if !side || !IsHeld(job) {
+            sizing := false
+            return
+        }
         PostMessage 0x112, 0xF000 | side, job.pos,, job.win
     } catch {
         sizing := false
@@ -172,6 +231,10 @@ CanResize() {
 #HotIf sizing
 ~*LButton Up:: {
     global sizing
+    if IsObject(sizing) {
+        MouseGetPos &x, &y
+        sizing.released := {x:x, y:y}
+    }
     sizing := false
 }
 #HotIf
@@ -247,20 +310,24 @@ class MinimizePair {
 }
 #HotIf
 
-; Pass the real modifier through to the shell. Only mask Start on a bare
-; left Win press. Watch for a chord only until the first other down event
-; or timeout. L0 collects no text; key history stays disabled.
+; Keep both physical Win events intact. Mask Start on key-down so the shell
+; never needs a second, synthetic Win release. L0 collects no text.
 class LeftWinTap {
     static guard := 0
     static start() {
-        this.cancel()
-        watch := InputHook("V L0 I T0.55")
+        if this.guard
+            return
+        watch := InputHook("V L0 I1 T0.55")
         watch.KeyOpt("{All}", "E")
+        watch.KeyOpt("{LWin}", "-E")
         this.guard := watch
         watch.Start()
     }
     static cancel() {
-        this.finish()
+        ; Keep the cancelled press latched until key-up. Key repeat after
+        ; a mouse click or Win+1 must not arm a second tap.
+        if this.guard
+            this.guard.Stop()
     }
     static finish() {
         watch := this.guard
@@ -274,15 +341,19 @@ class LeftWinTap {
 }
 
 #HotIf DesktopReady()
-~LWin:: {
-    if !GetKeyState("LWin", "P")
-        return
-    LeftWinTap.start()
+~*LWin:: {
+    Critical
     Send "{Blind}{vkE8}"
+    LeftWinTap.start()
+    if GetKeyState("Alt","P") || GetKeyState("Control","P") || GetKeyState("Shift","P") || GetKeyState("RWin","P")
+        LeftWinTap.cancel()
 }
 #HotIf LeftWinTap.guard
 ~*LWin Up:: {
-    if LeftWinTap.finish()
+    Critical
+    alone := LeftWinTap.finish()
+    Critical "Off"
+    if alone
         PadDispatch("recent")
 }
 ~*LButton::LeftWinTap.cancel()

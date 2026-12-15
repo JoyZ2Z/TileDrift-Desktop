@@ -5,7 +5,7 @@ use crate::border_manager::BORDER_WIDTH;
 use crate::border_manager::RenderTarget;
 use crate::border_manager::STYLE;
 use crate::border_manager::WindowKind;
-use crate::border_manager::window_kind_colour;
+use crate::border_manager::tile_colour;
 use crate::core::BorderStyle;
 use crate::core::Rect;
 use crate::windows_api;
@@ -408,7 +408,7 @@ impl Border {
                     WindowKind::Floating,
                     WindowKind::UnfocusedLocked,
                 ] {
-                    let color = window_kind_colour(window_kind);
+                    let color = tile_colour(self.tracking_hwnd, window_kind);
                     let color = D2D1_COLOR_F {
                         r: ((color & 0xFF) as f32) / 255.0,
                         g: (((color >> 8) & 0xFF) as f32) / 255.0,

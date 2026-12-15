@@ -38,7 +38,6 @@ use crate::SESSION_FLOATING_APPLICATIONS;
 use crate::SUBSCRIPTION_PIPES;
 use crate::SUBSCRIPTION_SOCKET_OPTIONS;
 use crate::SUBSCRIPTION_SOCKETS;
-use crate::TCP_CONNECTIONS;
 use crate::TRAY_AND_MULTI_WINDOW_IDENTIFIERS;
 use crate::WINDOWS_11;
 use crate::WORKSPACE_MATCHING_RULES;
@@ -100,11 +99,31 @@ use stackbar_manager::STACKBAR_TAB_HEIGHT;
 use stackbar_manager::STACKBAR_TAB_WIDTH;
 use stackbar_manager::STACKBAR_UNFOCUSED_TEXT_COLOUR;
 
+// Each live handler owns one clone in addition to the supervisor and acceptor.
+// The slot is returned even if a client disappears or its handler unwinds.
+const MAX_LOCAL_CLIENTS: usize = 64;
+const MAX_COMMAND_BYTES: u64 = 1024 * 1024;
+
+fn read_local_command(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<bool> {
+    line.clear();
+    // Support both newline-delimited commands and one final command at EOF.
+    let n = reader.take(MAX_COMMAND_BYTES + 1).read_line(line)?;
+    if n as u64 > MAX_COMMAND_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "local command too large",
+        ));
+    }
+    Ok(n != 0)
+}
+
 #[tracing::instrument]
 pub fn listen_for_commands(wm: Arc<Mutex<WindowManager>>) {
     std::thread::spawn(move || {
+        let clients = Arc::new(());
         loop {
             let wm = wm.clone();
+            let clients = clients.clone();
 
             let _ = std::thread::spawn(move || {
                 let listener = wm
@@ -114,23 +133,32 @@ pub fn listen_for_commands(wm: Arc<Mutex<WindowManager>>) {
                     .expect("could not clone unix listener");
 
                 tracing::info!("listening on komorebi.sock");
-                let mut connection_id = 0u64;
+                static NEXT_CONNECTION: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 for client in listener.incoming() {
                     match client {
                         Ok(stream) => {
-                            connection_id += 1;
-                            let connection = connection_id;
+                            // The supervisor and acceptor each hold one reference.
+                            if Arc::strong_count(&clients) >= MAX_LOCAL_CLIENTS + 2 {
+                                continue;
+                            }
+                            let slot = clients.clone();
+                            let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
                             let wm_clone = wm.clone();
-                            std::thread::spawn(move || {
-                                match stream.set_read_timeout(Some(Duration::from_secs(1))) {
-                                    Ok(()) => {}
-                                    Err(error) => tracing::error!("{}", error),
+                            if let Err(error) = std::thread::Builder::new().spawn(move || {
+                                let _slot = slot;
+                                let timeout = Some(Duration::from_secs(1));
+                                let result = (|| -> eyre::Result<()> {
+                                    stream.set_read_timeout(timeout)?;
+                                    stream.set_write_timeout(timeout)?;
+                                    read_commands_uds(&wm_clone, stream, connection)
+                                })();
+                                if let Err(error) = result {
+                                    tracing::error!("{}", error);
                                 }
-                                match read_commands_uds(&wm_clone, stream, connection) {
-                                    Ok(()) => {}
-                                    Err(error) => tracing::error!("{}", error),
-                                }
-                            });
+                            }) {
+                                tracing::error!("could not start local command handler: {error}");
+                            }
                         }
                         Err(error) => {
                             tracing::error!("{}", error);
@@ -141,47 +169,44 @@ pub fn listen_for_commands(wm: Arc<Mutex<WindowManager>>) {
             })
             .join();
 
-            tracing::error!("restarting failed thread");
+            tracing::error!("restarting command listener");
+            std::thread::sleep(Duration::from_millis(500));
         }
     });
 }
 
 #[tracing::instrument]
 pub fn listen_for_commands_tcp(wm: Arc<Mutex<WindowManager>>, port: usize) {
-    let listener =
-        TcpListener::bind(format!("0.0.0.0:{port}")).expect("could not start tcp server");
-
+    // SocketMessage is a local control interface without authentication.
+    let address = format!("127.0.0.1:{port}");
+    let listener = match TcpListener::bind(&address) {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!("could not start local TCP listener: {error}");
+            return;
+        }
+    };
     std::thread::spawn(move || {
-        tracing::info!("listening on 0.0.0.0:43663");
+        tracing::info!("listening on {address}");
         for client in listener.incoming() {
-            match client {
-                Ok(mut stream) => {
-                    net2::TcpStreamExt::set_keepalive(&stream, Some(Duration::from_secs(30)))
-                        .expect("TCP keepalive should be set");
-
-                    let addr = stream
-                        .peer_addr()
-                        .expect("incoming connection should have an address")
-                        .to_string();
-
-                    let mut connections = TCP_CONNECTIONS.lock();
-
-                    connections.insert(
-                        addr.clone(),
-                        stream.try_clone().expect("stream should be cloneable"),
-                    );
-
-                    tracing::info!("listening for incoming tcp messages from {}", &addr);
-
-                    match read_commands_tcp(&wm, &mut stream, &addr) {
-                        Ok(()) => {}
-                        Err(error) => tracing::error!("{}", error),
-                    }
-                }
+            let mut stream = match client {
+                Ok(stream) => stream,
                 Err(error) => {
-                    tracing::error!("{}", error);
-                    break;
+                    tracing::error!("TCP accept failed: {error}");
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
                 }
+            };
+            // The handler owns its socket. Never keep an extra connection or
+            // a shared registry lock across reads, EOF or a paused manager.
+            let result = (|| -> eyre::Result<()> {
+                stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+                let peer = stream.peer_addr()?.to_string();
+                read_commands_tcp(&wm, &mut stream, &peer)
+            })();
+            if let Err(error) = result {
+                tracing::warn!("local TCP handler ended: {error}");
             }
         }
     });
@@ -986,6 +1011,27 @@ impl WindowManager {
             }
             SocketMessage::Pan(direction) => self.pan(direction)?,
             SocketMessage::PanGesture(gesture) => self.pan_gesture(gesture)?,
+            SocketMessage::DragColumn(..) => {
+                eyre::bail!("column drag needs a dedicated connection")
+            }
+            SocketMessage::ResizeDragEdge(hwnd, side) => {
+                if !(1..=8).contains(&side) || WindowsApi::foreground_window().ok() != Some(hwnd) {
+                    reply.write_all(b"0")?;
+                    return Ok(());
+                }
+                let edge = self.focused_workspace().map_or(side, |ws| {
+                    crate::live_resize::resize_drag_edge(ws, hwnd, side)
+                });
+                if matches!(edge, 1 | 2 | 4 | 5 | 7 | 8)
+                    && self.focused_workspace().is_ok_and(|ws| {
+                        ws.is_scrolling() && ws.tile && ws.container_idx_for_window(hwnd).is_some()
+                    })
+                {
+                    crate::live_resize::arm_alt_resize(hwnd, edge);
+                }
+                reply.write_all(edge.to_string().as_bytes())?;
+                return Ok(());
+            }
             SocketMessage::ChangeLayout(layout) => self.change_workspace_layout_default(layout)?,
             SocketMessage::CycleLayout(direction) => self.cycle_layout(direction)?,
             SocketMessage::LayoutRatios(ref columns, ref rows) => {
@@ -2466,12 +2512,14 @@ fn read_commands_uds_stream(
     // perhaps whole-json objects for now, but termination is signalled by
     // socket shutdown.
     let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
+    while read_local_command(&mut reader, &mut line)? {
         let mut message = SocketMessage::from_str(&line)?;
+
+        if let SocketMessage::DragColumn(hwnd, side) = message
+            && !*owns_gesture
+        {
+            return crate::live_resize::column::serve(wm, &mut reader, &mut stream, hwnd, side);
+        }
 
         // the fingers of a gesture can be still for longer than a command is waited for, and
         // what they do next is told on this connection: it is closed when they have lifted
@@ -2479,7 +2527,7 @@ fn read_commands_uds_stream(
             message,
             SocketMessage::PanGesture(crate::core::PanGesture::Begin)
         ) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         }
 
         let guard = if *owns_gesture
@@ -2543,12 +2591,23 @@ fn read_commands_uds_stream(
                 wm.process_command(message, &mut stream)?;
                 if terminal && !wm.pan_active {
                     *owns_gesture = false;
+                    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
                 }
             }
         }
     }
 
     Ok(())
+}
+
+// Only the desktop socket tracks ownership and cancels on disconnect.
+fn tcp_command_allowed(message: &SocketMessage) -> bool {
+    !matches!(
+        message,
+        SocketMessage::PanGesture(_)
+            | SocketMessage::DragColumn(..)
+            | SocketMessage::ResizeDragEdge(..)
+    )
 }
 
 pub fn read_commands_tcp(
@@ -2558,23 +2617,22 @@ pub fn read_commands_tcp(
 ) -> eyre::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
 
+    let mut buf = [0; 1024];
     loop {
-        let mut buf = vec![0; 1024];
         match reader.read(&mut buf) {
-            Err(..) => {
-                tracing::warn!("removing disconnected tcp client: {addr}");
-                let mut connections = TCP_CONNECTIONS.lock();
-                connections.remove(addr);
-                break;
-            }
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
             Ok(size) => {
                 let Ok(message) = SocketMessage::from_str(&String::from_utf8_lossy(&buf[..size]))
                 else {
                     tracing::warn!("client sent an invalid message, disconnecting: {addr}");
-                    let mut connections = TCP_CONNECTIONS.lock();
-                    connections.remove(addr);
                     break;
                 };
+                if !tcp_command_allowed(&message) {
+                    tracing::warn!("interactive gesture requires a local desktop socket");
+                    break;
+                }
 
                 let mut wm = wm.lock();
 
@@ -2591,7 +2649,7 @@ pub fn read_commands_tcp(
                     };
                 }
 
-                wm.process_command(message.clone(), &mut *stream)?;
+                wm.process_command(message, &mut *stream)?;
             }
         }
     }
@@ -2637,6 +2695,36 @@ mod tests {
     use std::time::Duration;
     use uds_windows::UnixStream;
     use uuid::Uuid;
+
+    #[test]
+    fn tcp_cannot_leave_a_gesture_without_a_desktop_owner() {
+        use super::tcp_command_allowed;
+        use crate::core::PanGesture;
+        assert!(tcp_command_allowed(&SocketMessage::State));
+        assert!(!tcp_command_allowed(&SocketMessage::PanGesture(
+            PanGesture::Begin
+        )));
+        assert!(!tcp_command_allowed(&SocketMessage::PanGesture(
+            PanGesture::Cancel
+        )));
+        assert!(!tcp_command_allowed(&SocketMessage::DragColumn(1, 2)));
+        assert!(!tcp_command_allowed(&SocketMessage::ResizeDragEdge(1, 2)));
+    }
+
+    #[test]
+    fn local_commands_accept_eof_and_bound_each_message() {
+        let mut line = String::new();
+        let mut input = &b"first\nlast"[..];
+        assert!(super::read_local_command(&mut input, &mut line).unwrap());
+        assert_eq!(line, "first\n");
+        assert!(super::read_local_command(&mut input, &mut line).unwrap());
+        assert_eq!(line, "last");
+        assert!(!super::read_local_command(&mut input, &mut line).unwrap());
+        let oversized = vec![b'a'; super::MAX_COMMAND_BYTES as usize + 8];
+        let mut reader = oversized.as_slice();
+        assert!(super::read_local_command(&mut reader, &mut line).is_err());
+        assert_eq!(reader.len(), 7);
+    }
 
     fn send_socket_message(socket: &PathBuf, message: SocketMessage) {
         let mut stream = UnixStream::connect(socket).unwrap();

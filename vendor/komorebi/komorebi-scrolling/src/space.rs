@@ -347,6 +347,50 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
             .map(|column| self.width_of(column))
     }
 
+    /// Signed width changes to reachable presets. Host padding cancels out.
+    pub fn resize_stops(&self, id: &K, minimum: i32) -> Vec<(ColumnWidth, i32)> {
+        let Some(column) = self.position(id).map(|idx| &self.columns[idx]) else {
+            return Vec::new();
+        };
+        if self.len() < 2 || self.viewport.width <= 0 || column.fullscreen {
+            return Vec::new();
+        }
+        let start = self.width_of(column).round() as i32;
+        let lower = f64::from(column.min_width.unwrap_or(minimum).max(minimum));
+        let upper = f64::from(column.max_width.unwrap_or(i32::MAX));
+        self.options
+            .preset_widths
+            .iter()
+            .copied()
+            .chain([ColumnWidth::Proportion(1.0)])
+            .filter_map(|preset| {
+                let width = self.resolve(preset);
+                (width >= lower && width <= upper).then_some((preset, width.round() as i32 - start))
+            })
+            .collect()
+    }
+
+    /// Keep the proportional preset on release. An unpinned, very fast native
+    /// drag may have ended before the first preview, so allow approach there.
+    #[must_use]
+    pub fn nearby_width(&self, id: &K, change: i32, minimum: i32) -> Option<ColumnWidth> {
+        if change == 0 {
+            return None;
+        }
+        let radius = (f64::from(self.viewport.width) * 0.03).round() as i32;
+        self.resize_stops(id, minimum)
+            .into_iter()
+            .filter(|&(_, target)| {
+                let remaining = target - change;
+                remaining == 0
+                    || (target.abs() > radius
+                        && remaining.abs() <= radius
+                        && remaining.signum() == change.signum())
+            })
+            .min_by_key(|(_, target)| target.abs_diff(change))
+            .map(|(preset, _)| preset)
+    }
+
     /// How far into the strip the left edge of the viewport is.
     ///
     /// This is the number that something animating the scrolling would interpolate.
@@ -1114,6 +1158,23 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
         self.move_view(dx, 0.0);
     }
 
+    /// A short strip cannot span both edges without changing another width.
+    /// Keep the end that stopped the resize, including on the release frame.
+    pub fn constrain_resize(&mut self, keep_right: bool) {
+        if self.columns.is_empty() {
+            return;
+        }
+        let geometry = self.geometry();
+        let (left, right) = self.view_edges(&geometry);
+        let x = geometry.xs[self.active];
+        let position = if right < left && keep_right {
+            right
+        } else {
+            (x - self.active_x).clamp(left, right.max(left))
+        };
+        self.active_x = x - position;
+    }
+
     fn move_view(&mut self, dx: f64, overscroll: f64) {
         if self.columns.is_empty() || !dx.is_finite() {
             return;
@@ -1237,6 +1298,11 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
     /// strip: with the first column aligned to the left, and with the last aligned to the right,
     /// or the same if the strip fits in the viewport.
     fn view_range(&self, geometry: &Geometry) -> (f64, f64) {
+        let (left, right) = self.view_edges(geometry);
+        (left, right.max(left))
+    }
+
+    fn view_edges(&self, geometry: &Geometry) -> (f64, f64) {
         let view_width = f64::from(self.viewport.width);
         let gaps = f64::from(self.options.gaps);
         let last = self.columns.len() - 1;
@@ -1254,7 +1320,7 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
             )
         };
 
-        (first_aligned, last_aligned.max(first_aligned))
+        (first_aligned, last_aligned)
     }
 
     /// Centre the active column, this once.

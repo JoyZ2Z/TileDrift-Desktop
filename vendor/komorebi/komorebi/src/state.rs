@@ -81,6 +81,32 @@ pub struct State {
     pub virtual_desktop_id: Option<Vec<u8>>,
 }
 
+/// Readers (including the hotkey process) must only see complete snapshots.
+/// Create in the target directory so replacement does not cross volumes.
+pub(crate) fn save_json(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let staging = path.with_file_name(format!(".komorebi-{}.tmp", nanoid::nanoid!()));
+    let mut file = std::fs::File::create_new(&staging)?;
+    let saved = file.write_all(data);
+    drop(file);
+    if let Err(error) = saved.and_then(|_| std::fs::rename(&staging, path)) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[test]
+fn staging_failure_cleans_up_its_own_file() {
+    let root = std::env::temp_dir().join(format!("state-{}", uuid::Uuid::new_v4()));
+    let destination = root.join("reserved");
+    std::fs::create_dir_all(&destination).unwrap();
+    assert!(save_json(&destination, b"[]").is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_dir(destination).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 impl State {
     pub fn for_restart(wm: &WindowManager) -> Self {
         let mut state = Self::from(wm);

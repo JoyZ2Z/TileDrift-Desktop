@@ -325,6 +325,59 @@ pub fn destroy_all_borders() -> color_eyre::Result<()> {
     Ok(())
 }
 
+// A snap belongs to one drag, including when the next drag uses the same HWND.
+// Both the Windows accent and the custom border read this on ordinary repaints.
+static SNAPPED: Mutex<Option<(isize, usize)>> = Mutex::new(None);
+
+pub(crate) struct SnapBorder(isize, usize);
+
+impl SnapBorder {
+    pub(crate) fn show(hwnd: isize, generation: usize) -> Self {
+        let old = SNAPPED.lock().replace((hwnd, generation));
+        if let Some((previous, _)) = old
+            && previous != hwnd
+        {
+            Self::refresh(previous);
+        }
+        Self::refresh(hwnd);
+        Self(hwnd, generation)
+    }
+
+    fn refresh(hwnd: isize) {
+        match IMPLEMENTATION.load() {
+            BorderImplementation::Windows => send_notification(Some(hwnd)),
+            BorderImplementation::Komorebi => {
+                if let Some(border) = BORDER_STATE
+                    .lock()
+                    .values()
+                    .find(|b| b.tracking_hwnd == hwnd)
+                {
+                    border.request_brush_update();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SnapBorder {
+    fn drop(&mut self) {
+        let mut current = SNAPPED.lock();
+        if *current == Some((self.0, self.1)) {
+            *current = None;
+            drop(current);
+            Self::refresh(self.0);
+        }
+    }
+}
+
+fn tile_colour(hwnd: isize, kind: WindowKind) -> u32 {
+    if SNAPPED.lock().is_some_and(|(target, _)| target == hwnd) {
+        u32::from(Colour::Rgb(Rgb::new(60, 234, 148)))
+    } else {
+        window_kind_colour(kind)
+    }
+}
+
 fn window_kind_colour(focus_kind: WindowKind) -> u32 {
     match focus_kind {
         WindowKind::Unfocused => UNFOCUSED.load(Ordering::Relaxed),
@@ -493,10 +546,9 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                                 WindowKind::Single
                             };
 
-                            c.focused_window()
-                                .copied()
-                                .unwrap_or_default()
-                                .set_accent(window_kind_colour(window_kind))?;
+                            if let Some(window) = c.focused_window() {
+                                window.set_accent(tile_colour(window.hwnd, window_kind))?;
+                            }
                         }
 
                         for window in ws.floating_windows() {
@@ -1141,6 +1193,21 @@ impl From<ZOrder> for isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_colour_is_scoped_to_the_window_and_current_drag() {
+        let hwnd = 0x7e57_0300;
+        let normal = tile_colour(hwnd, WindowKind::Single);
+        let first = SnapBorder::show(hwnd, 31);
+        let green = u32::from(Colour::Rgb(Rgb::new(60, 234, 148)));
+        assert_eq!(tile_colour(hwnd, WindowKind::Single), green);
+        assert_eq!(tile_colour(hwnd + 1, WindowKind::Single), normal);
+        let next = SnapBorder::show(hwnd, 32);
+        drop(first);
+        assert_eq!(tile_colour(hwnd, WindowKind::Stack), green);
+        drop(next);
+        assert_eq!(tile_colour(hwnd, WindowKind::Single), normal);
+    }
 
     #[test]
     fn a_window_is_ghosted_from_when_it_is_said_to_be_until_it_is_not() {

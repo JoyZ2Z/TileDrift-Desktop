@@ -181,7 +181,7 @@ struct Opts {
     /// Wait for `komorebic complete-configuration` to be sent before processing events
     #[clap(short, long)]
     await_configuration: bool,
-    /// Start a TCP server on the given port to allow the direct sending of SocketMessages
+    /// Accept SocketMessages on 127.0.0.1 at the given port (30s idle timeout)
     #[clap(short, long)]
     tcp_port: Option<usize>,
     /// Path to a static configuration JSON file
@@ -324,7 +324,9 @@ fn main() -> eyre::Result<()> {
     let dumped_state = temp_dir().join("komorebi.state.json");
 
     if !opts.clean_state && dumped_state.is_file() {
-        if let Ok(state) = serde_json::from_str(&std::fs::read_to_string(&dumped_state)?) {
+        if let Ok(data) = std::fs::read(&dumped_state)
+            && let Ok(state) = serde_json::from_slice(&data)
+        {
             wm.lock().apply_state(state, true);
         } else {
             tracing::warn!(

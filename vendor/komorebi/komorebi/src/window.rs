@@ -472,6 +472,15 @@ impl Window {
         let window_rect = WindowsApi::window_rect(self.hwnd)?;
 
         NativeDispatcher::supersede_move(self.hwnd);
+        if live_resize::is_stepping() && crate::animation::native_frame::collecting_column() {
+            // Include unchanged rectangles too: on a rapid reversal a previous
+            // asynchronous move may still be on its way to this HWND.
+            if window_rect != *layout {
+                crate::windows_api::chromium::forget(self.hwnd);
+            }
+            crate::animation::native_frame::position(self.hwnd, *layout);
+            return Ok(());
+        }
         if window_rect.eq(layout) {
             if live_resize::is_stepping() {
                 tracing::debug!(
@@ -1107,6 +1116,15 @@ fn window_is_eligible(
     }
 
     if should_ignore && !managed_override {
+        return false;
+    }
+
+    // A wizard with a caption and WINDOWEDGE can otherwise enter the tiling
+    // ring before its first foreground event. Respect explicit placement rules.
+    if !managed_override
+        && debug.matches_floating_applications.is_none()
+        && crate::windows_api::float_layer::dialog_surface(*style, *ex_style, class)
+    {
         return false;
     }
 

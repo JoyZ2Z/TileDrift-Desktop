@@ -11,12 +11,32 @@ type Positions = Vec<(isize, Rect)>;
 
 #[derive(Default)]
 struct Frame {
+    column: bool,
     placements: Positions,
     translations: Positions,
 }
 
 thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+}
+
+/// Use the same HWND batch for a whole column drag. Per-window throttling
+/// would allow one neighbour to advance a frame without the others.
+pub(crate) fn with_column_frame<T>(render: impl FnOnce() -> T) -> (T, bool) {
+    FRAME.with(|f| {
+        *f.borrow_mut() = Some(Frame {
+            column: true,
+            ..Default::default()
+        })
+    });
+    let result = render();
+    let frame = FRAME.with(|f| f.borrow_mut().take()).unwrap_or_default();
+    let submitted = WindowsApi::position_column_frame(&frame.placements);
+    (result, submitted)
+}
+
+pub(crate) fn collecting_column() -> bool {
+    FRAME.with(|f| f.borrow().as_ref().is_some_and(|frame| frame.column))
 }
 
 /// Layout-animation render calls on the same thread share a native position batch.

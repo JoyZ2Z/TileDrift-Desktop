@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env::temp_dir;
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::num::NonZeroUsize;
@@ -266,7 +265,7 @@ impl WindowManager {
         if can_apply {
             if at_startup {
                 state.recover_minimized();
-                self.resume_pad(&state);
+                self.resume_pad(&mut state);
             }
             tracing::info!(
                 "applying state from {}",
@@ -1508,24 +1507,31 @@ impl WindowManager {
         crate::remember_window_mode::flush();
         self.abort_pan_for_workspace_switch();
         let state = &State::for_restart(self);
-        std::fs::write(
-            temp_dir().join("komorebi.state.json"),
-            serde_json::to_string_pretty(&state)?,
-        )?;
+        let path = temp_dir().join("komorebi.state.json");
+        let save = serde_json::to_vec_pretty(state)
+            .map_err(std::io::Error::other)
+            .and_then(|data| crate::state::save_json(&path, &data));
+        if let Err(error) = save {
+            tracing::warn!("could not save restart state: {error}");
+        }
 
         ANIMATION_ENABLED_PER_ANIMATION.lock().clear();
         ANIMATION_ENABLED_GLOBAL.store(false, Ordering::SeqCst);
-        self.restore_all_windows(ignore_restore)?;
+        if let Err(error) = self.restore_all_windows(ignore_restore) {
+            tracing::warn!("window cleanup during shutdown: {error}");
+        }
         AnimationEngine::wait_for_all_animations();
 
-        if WindowsApi::focus_follows_mouse()? {
-            WindowsApi::disable_focus_follows_mouse()?;
+        if WindowsApi::focus_follows_mouse().unwrap_or(false)
+            && let Err(error) = WindowsApi::disable_focus_follows_mouse()
+        {
+            tracing::warn!("could not restore focus setting: {error}");
         }
 
         let sockets = SUBSCRIPTION_SOCKETS.lock();
         for path in (*sockets).values() {
             if let Ok(stream) = UnixStream::connect(path) {
-                stream.shutdown(Shutdown::Both)?;
+                let _ = stream.shutdown(Shutdown::Both);
             }
         }
 
@@ -1537,9 +1543,10 @@ impl WindowManager {
 
     #[tracing::instrument(skip(self))]
     pub fn restore_all_windows(&mut self, ignore_restore: bool) -> eyre::Result<()> {
-        let cancelled = self.cancel_workspace_pan();
+        if let Err(error) = self.cancel_workspace_pan() {
+            tracing::warn!("could not cancel workspace preview during restore: {error}");
+        }
         self.float_layer.clear();
-        cancelled?;
         tracing::info!("restoring all hidden windows");
         self.scratchpad.restore_on_exit();
 
@@ -1560,14 +1567,22 @@ impl WindowManager {
             transparency_manager::release(hwnd);
         }
         let border_implementation = border_manager::IMPLEMENTATION.load();
+        // One HWND may already have been destroyed or belong to an elevated
+        // app. Continue restoring the rest, then report the first failure.
+        let mut cleanup = Ok(());
+        let restore_border = |window: &Window| {
+            if matches!(border_implementation, BorderImplementation::Windows) {
+                window.remove_accent()
+            } else {
+                Ok(())
+            }
+        };
 
         for monitor in self.monitors_mut() {
             for workspace in monitor.workspaces_mut() {
                 if let Some(monocle) = &workspace.monocle_container {
                     for window in monocle.windows() {
-                        if matches!(border_implementation, BorderImplementation::Windows) {
-                            window.remove_accent()?;
-                        }
+                        cleanup = cleanup.and(restore_border(window));
                     }
                 }
 
@@ -1584,18 +1599,16 @@ impl WindowManager {
                         .is_some();
 
                         if should_remove_titlebar_for_window {
-                            window.add_title_bar()?;
+                            cleanup = cleanup.and(window.add_title_bar());
                         }
 
-                        if matches!(border_implementation, BorderImplementation::Windows) {
-                            window.remove_accent()?;
-                        }
+                        cleanup = cleanup.and(restore_border(window));
                     }
                 }
             }
         }
 
-        Ok(())
+        cleanup
     }
 
     #[tracing::instrument(skip(self))]
@@ -4132,22 +4145,11 @@ impl WindowManager {
 
             // Save to file
             let hwnd_json = DATA_DIR.join("komorebi.hwnd.json");
-            match OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .create(true)
-                .open(hwnd_json)
-            {
-                Ok(file) => {
-                    if let Err(error) =
-                        serde_json::to_writer_pretty(&file, &known_hwnds.keys().collect::<Vec<_>>())
-                    {
-                        tracing::error!("Failed to save list of known_hwnds on file: {}", error);
-                    }
-                }
-                Err(error) => {
-                    tracing::error!("Failed to save list of known_hwnds on file: {}", error);
-                }
+            let save = serde_json::to_vec_pretty(&known_hwnds.keys().collect::<Vec<_>>())
+                .map_err(std::io::Error::other)
+                .and_then(|data| crate::state::save_json(&hwnd_json, &data));
+            if let Err(error) = save {
+                tracing::error!("failed to save known windows: {error}");
             }
 
             // Store new hwnds
