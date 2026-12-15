@@ -1,33 +1,27 @@
-# TileDrift Desktop · 安装向导 / Installation
+# TileDrift Desktop installation
 
-[简体中文](../README.md) · [English](../README.en.md) · [Agent](#agent-runbook)
+[Home](../README.md) · [简体中文](install.zh-CN.md) · [Agent runbook](#agent-runbook) · [Troubleshooting](guide.md#verification-and-recovery)
 
-## 选一条安装路径
+## Windows installation
 
-在 Windows 11 x64 的普通用户终端中操作。已有 Git 就按下方克隆。没有 Git 可[下载源码 ZIP](https://github.com/JoyZ2Z/komorebi-yasb-desktop/archive/refs/heads/main.zip)，完整解压到较短路径，在包含 `setup.cmd` 的目录打开终端，从第三行开始。
+Open PowerShell as your regular Windows 11 x64 user. With Git installed, run the three lines below. Otherwise [download the source ZIP](https://github.com/JoyZ2Z/TileDrift-Desktop/archive/refs/heads/main.zip), extract everything to a short path, open the folder containing `setup.cmd` and run only the last line.
 
 ```powershell
-git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git tiledrift-desktop
+git clone https://github.com/JoyZ2Z/TileDrift-Desktop.git tiledrift-desktop
 cd tiledrift-desktop
 .\setup.cmd -Check
 ```
 
-**看到 BLOCKED 就先停下。** 已有安装时，从原安装目录运行随附的 `.\Restore-Startup.ps1 -VerifyOnly`。迁移前备份 profiles 和个人 Scratchpad 规则，参考[升级说明](guide.md#检查与恢复)。不要直接删除旧目录。
+**Stop if you see BLOCKED.** Verify an existing installation from its own directory with `.\Restore-Startup.ps1 -VerifyOnly` in PowerShell 7. Follow the [migration steps](guide.md#verification-and-recovery) before replacing anything.
 
-| 目的 | 命令 |
+Choose one mode. Use a fresh path for each. The default remains `%LOCALAPPDATA%\KomoDesk` for compatibility. Even a preview may install PowerShell 7.
+
+| Goal | Command |
 | --- | --- |
-| 仅预览配置和快捷方式，使用新目录 | `.\setup.cmd -PrepareOnly -Root "$env:TEMP\TileDrift-preview"` |
-| 构建到新目录，不注册或启动桌面 | `.\setup.cmd -BuildOnly -Root "$env:LOCALAPPDATA\TileDrift-build"` |
-| 完整安装并立即验证 | `.\setup.cmd` |
-| 注册登录任务、应用手势，延后启动 | `.\setup.cmd -NoStart` |
-
-这些模式独立使用。预览或构建后，完整安装请另选空闲路径。默认目录仍为 `%LOCALAPPDATA%\KomoDesk`，已有配置和工具名保持兼容。
-
-完整安装会安装用户字体、注册两个登录任务、修改三指和四指映射。首次构建需要联网，可能安装 PowerShell 7、Rust、Visual Studio C++ 工具和 Windows SDK，期间可能请求管理员授权。预览也需要 PowerShell 7。缺少 AutoHotkey v2 时，按预检提示安装后再启动桌面，才能用左 Win、Scratchpad 组合键、Alt+Z 和 Alt 拖动。启用后用右 Win 或 Ctrl+Esc 打开开始菜单。
-
-## Windows installation
-
-Use a regular Windows 11 x64 terminal. Run the clone and check commands above, or [download the source ZIP](https://github.com/JoyZ2Z/komorebi-yasb-desktop/archive/refs/heads/main.zip), extract the entire folder and run `.\setup.cmd -Check` beside the script. Resolve any blockers first. Run `.\setup.cmd` for a full install. The two preview modes above require separate new destinations. Even preview may install PowerShell 7.
+| Preview configuration and shortcuts | `.\setup.cmd -PrepareOnly -Root "$env:TEMP\TileDrift-preview"` |
+| Build without registering tasks or starting the desktop | `.\setup.cmd -BuildOnly -Root "$env:LOCALAPPDATA\TileDrift-build"` |
+| Install and verify immediately | `.\setup.cmd` |
+| Register tasks and gestures but start at next sign-in | `.\setup.cmd -NoStart` |
 
 The first build needs internet and may install Rust, MSVC and a Windows SDK. Full setup installs user fonts, registers two sign-in tasks and changes three- and four-finger gestures. AutoHotkey v2 is optional for the core desktop and required for Left Win, Scratchpad bindings, Alt+Z and Alt+drag. With it enabled, use Right Win or Ctrl+Esc for Start. Keep the original installer and back up profiles and personal rules before migrating.
 
