@@ -326,19 +326,30 @@ impl WindowManager {
                             workspace.layout_options = layout_options;
                             workspace.layout_defaults_cache = layout_defaults_cache;
 
+                            // New windows must be inserted after the whole restored column.
+                            if at_startup
+                                && let Some(strip) = state
+                                    .restart_scrolling
+                                    .get_mut(format!("{monitor_idx}:{workspace_idx}"))
+                            {
+                                workspace.restore_scrolling(strip.take());
+                            }
+
                             if state_monitor.focused_workspace_idx() == workspace_idx {
                                 focused_workspace = workspace_idx;
                             }
                         }
                     }
                     if let Some(workspace) = monitor.workspaces_mut().get_mut(focused_workspace) {
-                        let selected = workspace.focused_container_idx();
-                        let was_empty = workspace.containers().is_empty();
+                        let selected = workspace.focused_container().map(|c| c.id.clone());
                         for window in new_windows {
                             workspace.new_container_for_window(window);
                         }
-                        if !was_empty {
-                            workspace.focus_container(selected);
+                        if let Some(id) = selected
+                            && let Some(index) =
+                                workspace.containers().iter().position(|c| c.id == id)
+                        {
+                            workspace.focus_container(index);
                         }
                     }
                 }
@@ -1503,12 +1514,21 @@ impl WindowManager {
         tracing::info!(
             "received stop command, restoring all hidden windows and terminating process"
         );
+        self.shutdown(ignore_restore, 0)
+    }
 
+    pub fn stop_on_ctrl_c(&mut self) -> ! {
+        tracing::info!("received ctrl-c, restoring windows and terminating process");
+        self.shutdown(false, 130)
+    }
+
+    // Both exits must attempt to unhide windows even if the state file cannot be saved.
+    fn shutdown(&mut self, ignore_restore: bool, exit_code: i32) -> ! {
         crate::remember_window_mode::flush();
         self.abort_pan_for_workspace_switch();
         let state = &State::for_restart(self);
         let path = temp_dir().join("komorebi.state.json");
-        let save = serde_json::to_vec_pretty(state)
+        let save = crate::window::restart_bytes(state)
             .map_err(std::io::Error::other)
             .and_then(|data| crate::state::save_json(&path, &data));
         if let Err(error) = save {
@@ -1538,7 +1558,7 @@ impl WindowManager {
         let socket = DATA_DIR.join("komorebi.sock");
         let _ = std::fs::remove_file(socket);
 
-        std::process::exit(0)
+        std::process::exit(exit_code)
     }
 
     #[tracing::instrument(skip(self))]

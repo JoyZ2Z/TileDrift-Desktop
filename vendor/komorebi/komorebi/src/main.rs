@@ -8,7 +8,6 @@
 )]
 
 use std::env::temp_dir;
-use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,9 +18,6 @@ use clap::Parser;
 use clap::ValueEnum;
 use color_eyre::eyre;
 use crossbeam_utils::Backoff;
-use komorebi::animation::ANIMATION_ENABLED_GLOBAL;
-use komorebi::animation::ANIMATION_ENABLED_PER_ANIMATION;
-use komorebi::animation::AnimationEngine;
 use komorebi::animation::FORCE_WORKSPACE_ANIMATION_ON_CONFIG_LOAD;
 use komorebi::replace_env_in_path;
 use parking_lot::Mutex;
@@ -33,7 +29,6 @@ use sysinfo::ProcessesToUpdate;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
-use uds_windows::UnixStream;
 
 use komorebi::CUSTOM_FFM;
 use komorebi::DATA_DIR;
@@ -325,7 +320,7 @@ fn main() -> eyre::Result<()> {
 
     if !opts.clean_state && dumped_state.is_file() {
         if let Ok(data) = std::fs::read(&dumped_state)
-            && let Ok(state) = serde_json::from_slice(&data)
+            && let Ok(state) = serde_json::from_slice::<State>(&data)
         {
             wm.lock().apply_state(state, true);
         } else {
@@ -339,7 +334,9 @@ fn main() -> eyre::Result<()> {
     {
         let mut wm = wm.lock();
         wm.adopt_startup_scratchpad();
-        wm.retile_all(false)?;
+        // Applying the session already restored user sizing. A forced reset here
+        // would selectively erase it on the foreground workspace of each monitor.
+        wm.retile_all(true)?;
         wm.update_known_hwnds();
     }
 
@@ -382,30 +379,5 @@ fn main() -> eyre::Result<()> {
         .recv()
         .expect("could not receive signal on ctrl-c channel");
 
-    tracing::error!("received ctrl-c, restoring all hidden windows and terminating process");
-    komorebi::remember_window_mode::flush();
-
-    let state = State::for_restart(&wm.lock());
-    std::fs::write(dumped_state, serde_json::to_string_pretty(&state)?)?;
-
-    ANIMATION_ENABLED_PER_ANIMATION.lock().clear();
-    ANIMATION_ENABLED_GLOBAL.store(false, Ordering::SeqCst);
-    wm.lock().restore_all_windows(false)?;
-    AnimationEngine::wait_for_all_animations();
-
-    if WindowsApi::focus_follows_mouse()? {
-        WindowsApi::disable_focus_follows_mouse()?;
-    }
-
-    let sockets = komorebi::SUBSCRIPTION_SOCKETS.lock();
-    for path in (*sockets).values() {
-        if let Ok(stream) = UnixStream::connect(path) {
-            stream.shutdown(Shutdown::Both)?;
-        }
-    }
-
-    let socket = DATA_DIR.join("komorebi.sock");
-    let _ = std::fs::remove_file(socket);
-
-    std::process::exit(130);
+    wm.lock().stop_on_ctrl_c();
 }

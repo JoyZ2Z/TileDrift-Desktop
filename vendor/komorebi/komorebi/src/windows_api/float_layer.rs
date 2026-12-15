@@ -86,6 +86,9 @@ fn set_visible(h: isize, visible: bool) -> bool {
     } else {
         SWP_HIDEWINDOW
     };
+    // Use the same instant transition for both halves of a Scratchpad
+    // switch. The guard is released on success and on rejected positions.
+    let _pause = crate::window::DwmTransitionPause::for_scratchpad(h);
     WindowsApi::set_window_pos(hwnd, &Rect::default(), HWND::default(), flags.bits() | op.0).is_ok()
         && WindowsApi::is_window_visible(h) == visible
 }

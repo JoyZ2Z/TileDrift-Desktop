@@ -347,6 +347,13 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
             .map(|column| self.width_of(column))
     }
 
+    /// User choices only. Do not carry over measured limits or temporary fullscreen.
+    #[must_use]
+    pub fn column_sizing(&self, id: &K) -> Option<(Option<ColumnWidth>, bool)> {
+        let column = &self.columns[self.position(id)?];
+        Some((column.width, column.full_width))
+    }
+
     /// Signed width changes to reachable presets. Host padding cancels out.
     pub fn resize_stops(&self, id: &K, minimum: i32) -> Vec<(ColumnWidth, i32)> {
         let Some(column) = self.position(id).map(|idx| &self.columns[idx]) else {
@@ -1508,13 +1515,13 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
         let mut placements = Vec::with_capacity(self.tile_count());
 
         for (index, column) in self.columns.iter().enumerate() {
-            let left = geometry.xs[index] - view_pos;
-            let right = left + geometry.widths[index];
-
-            // Edges are rounded, not widths, so that columns that touch in the strip still do
-            // once they are in pixels.
-            let x = left.round() as i32;
-            let end = right.round() as i32;
+            // Use the next column's exact pixel edge. Subtracting the pan offset
+            // before adding a fractional width can round the same seam twice.
+            let x = (geometry.xs[index] - view_pos).round() as i32;
+            let end = match geometry.xs.get(index + 1) {
+                Some(next) => ((*next - view_pos).round() as i32).saturating_sub(gaps),
+                None => (geometry.xs[index] + geometry.widths[index] - view_pos).round() as i32,
+            };
 
             let (top, column_height, between) = if column.fullscreen {
                 (0, height, 0)
@@ -1560,7 +1567,7 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
     }
 
     /// The height that a tile was given, if it was given one.
-    fn height_given(&self, id: &K) -> Option<TileHeight> {
+    pub fn height_given(&self, id: &K) -> Option<TileHeight> {
         self.heights
             .iter()
             .find(|(tile, _)| tile == id)

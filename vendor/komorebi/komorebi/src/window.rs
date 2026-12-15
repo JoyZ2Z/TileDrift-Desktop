@@ -71,30 +71,90 @@ pub static MINIMUM_HEIGHT: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     static INITIAL_PLACEMENT: Cell<Option<isize>> = const { Cell::new(None) };
+    static SAVING_RESTART: Cell<bool> = const { Cell::new(false) };
+}
+
+// Window deserialization needs only the HWND. Avoid querying or persisting
+// document titles during shutdown. Other threads still serve full IPC messages.
+pub(crate) fn restart_bytes(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SAVING_RESTART.set(self.0);
+        }
+    }
+    let _reset = Reset(SAVING_RESTART.replace(true));
+    serde_json::to_vec(value)
+}
+
+#[test]
+fn restart_serialization_is_scoped_and_does_not_include_window_metadata() {
+    let window = Window::from(0);
+    let bytes = restart_bytes(&[window]).unwrap();
+    assert_eq!(bytes, br#"[{"hwnd":0}]"#);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Window>>(&bytes).unwrap(),
+        vec![window]
+    );
+    assert!(!SAVING_RESTART.get());
+    let invalid = std::collections::HashMap::from([((1, 2), window)]);
+    assert!(restart_bytes(&invalid).is_err());
+    assert!(!SAVING_RESTART.get());
 }
 
 /// Places one newly managed window directly and temporarily suppresses its DWM transitions
 /// through the first layout pass, including any restore from a maximized startup size.
 pub(crate) struct InitialPlacement {
-    window: Window,
     previous: Option<isize>,
-    suppressed: bool,
+    _transitions: Option<DwmTransitionPause>,
 }
 
 impl InitialPlacement {
     pub(crate) fn begin(window: Window) -> Self {
         let previous = INITIAL_PLACEMENT.with(|target| target.replace(Some(window.hwnd)));
-        let suppressed =
-            previous != Some(window.hwnd) && Self::set_transitions_disabled(window, true);
         Self {
-            window,
             previous,
-            suppressed,
+            _transitions: if previous == Some(window.hwnd) {
+                None
+            } else {
+                DwmTransitionPause::begin(window)
+            },
         }
     }
 
     fn targets(hwnd: isize) -> bool {
         INITIAL_PLACEMENT.with(|target| target.get() == Some(hwnd))
+    }
+}
+
+impl Drop for InitialPlacement {
+    fn drop(&mut self) {
+        INITIAL_PLACEMENT.with(|target| target.set(self.previous));
+    }
+}
+
+// Keep the write-only DWM override local to one synchronous operation.
+// Never enable animations on a different window if the app exits in the call.
+#[must_use]
+pub(crate) struct DwmTransitionPause {
+    window: Window,
+    owner: (u32, u32),
+}
+
+impl DwmTransitionPause {
+    fn begin(window: Window) -> Option<Self> {
+        let owner = WindowsApi::window_thread_process_id(window.hwnd);
+        if owner.0 == 0 || owner.1 == 0 || !Self::set_transitions_disabled(window, true) {
+            return None;
+        }
+        Some(Self { window, owner })
+    }
+
+    pub(crate) fn for_scratchpad(hwnd: isize) -> Option<Self> {
+        if InitialPlacement::targets(hwnd) {
+            return None;
+        }
+        Self::begin(Window::from(hwnd))
     }
 
     fn set_transitions_disabled(window: Window, disabled: bool) -> bool {
@@ -112,12 +172,11 @@ impl InitialPlacement {
     }
 }
 
-impl Drop for InitialPlacement {
+impl Drop for DwmTransitionPause {
     fn drop(&mut self) {
-        if self.suppressed {
+        if WindowsApi::window_thread_process_id(self.window.hwnd) == self.owner {
             Self::set_transitions_disabled(self.window, false);
         }
-        INITIAL_PLACEMENT.with(|target| target.set(self.previous));
     }
 }
 
@@ -203,6 +262,11 @@ impl Serialize for Window {
     where
         S: Serializer,
     {
+        if SAVING_RESTART.get() {
+            let mut state = serializer.serialize_struct("Window", 1)?;
+            state.serialize_field("hwnd", &self.hwnd)?;
+            return state.end();
+        }
         let mut state = serializer.serialize_struct("Window", 5)?;
         state.serialize_field("hwnd", &self.hwnd)?;
         state.serialize_field(

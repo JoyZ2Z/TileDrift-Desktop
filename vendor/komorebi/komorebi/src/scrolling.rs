@@ -4,6 +4,8 @@
 //! `komorebi-scrolling` crate, so that every komorebi shares it. What is here is what needs a
 //! [`Workspace`]: a container is a tile in the strip, and is known to it by its id.
 
+mod restart;
+
 use crate::WINDOW_HANDLING_BEHAVIOUR;
 use crate::animation::ANIMATION_ENABLED_GLOBAL;
 use crate::animation::ANIMATION_ENABLED_PER_ANIMATION;
@@ -1327,6 +1329,88 @@ mod tests {
 
     fn workspace(columns: usize, count: isize) -> Workspace {
         workspace_from(columns, 1, count)
+    }
+
+    // Empty containers exercise persistence without touching any desktop windows.
+    fn restart_fixture() -> Workspace {
+        let mut ws = workspace(2, 0);
+        for i in 0..4 {
+            ws.insert_container_at_idx(i, Container::default());
+        }
+        ws.focus_container(1);
+        ws.layout_scrolling(&AREA, 0);
+        ws
+    }
+
+    #[test]
+    fn restart_restores_split_before_insertion_and_keeps_current_defaults() {
+        let mut ws = restart_fixture();
+        assert!(ws.scrolling_for_restart().is_none());
+        ws.consume_scrolling(OperationDirection::Right);
+        ws.focus_container(1);
+        let ids = ws.container_ids();
+        let space = ws.scrolling.as_mut().unwrap();
+        space.set_width(&ids[1], ColumnWidth::Fixed(520));
+        space.set_tile_height(&ids[2], komorebi_scrolling::TileHeight::Fixed(300));
+        space.set_width(&ids[3], ColumnWidth::Proportion(0.75));
+        space.toggle_full_width(&ids[3]);
+        let saved = ws.scrolling_for_restart().unwrap();
+        ws.scrolling = None;
+        ws.set_scrolling_columns(3);
+        ws.restore_scrolling(saved);
+        assert_eq!(ws.scrolling_insertion_idx(), Some(3));
+        let space = ws.scrolling.as_mut().unwrap();
+        assert_eq!(space.ids(), ids);
+        assert_eq!(space.active_id(), Some(&ids[1]));
+        assert_eq!(space.column_width(&ids[0]), Some(400.0));
+        assert_eq!(space.column_width(&ids[2]), Some(520.0));
+        assert_eq!(space.tile_height(&ids[2]), Some(300.0));
+        assert_eq!(space.column_width(&ids[3]), Some(1200.0));
+        space.toggle_full_width(&ids[3]);
+        assert_eq!(space.column_width(&ids[3]), Some(900.0));
+    }
+
+    #[test]
+    fn restart_recovers_top_tile_height_and_wide_column_after_display_shrinks() {
+        let mut ws = restart_fixture();
+        ws.consume_scrolling(OperationDirection::Right);
+        let ids = ws.container_ids();
+        let space = ws.scrolling.as_mut().unwrap();
+        space.set_width(&ids[1], ColumnWidth::Fixed(1490));
+        space.set_tile_height(&ids[1], komorebi_scrolling::TileHeight::Fixed(250));
+        let saved = ws.scrolling_for_restart().unwrap();
+        ws.scrolling = None;
+        ws.restore_scrolling(saved);
+        ws.layout_scrolling(&Rect { right: 900, ..AREA }, 0);
+        let space = ws.scrolling.as_ref().unwrap();
+        assert_eq!(space.column_width(&ids[2]), Some(1490.0));
+        assert_eq!(space.tile_height(&ids[1]), Some(250.0));
+    }
+
+    #[test]
+    fn restart_rejects_stale_or_malformed_columns_without_partial_restore() {
+        let mut ws = restart_fixture();
+        ws.consume_scrolling(OperationDirection::Right);
+        let saved = ws.scrolling_for_restart().unwrap();
+        ws.scrolling = None;
+        for (key, value) in [
+            ("width", serde_json::json!(-1)),
+            ("height", serde_json::json!(i32::MAX)),
+            ("columns", serde_json::json!([])),
+            ("owners", serde_json::json!([[42, 12]])),
+        ] {
+            let mut bad = saved.clone();
+            bad[key] = value;
+            ws.restore_scrolling(bad);
+            assert!(ws.scrolling.is_none());
+        }
+        let mut bad = saved.clone();
+        bad["columns"][1]["width"] = serde_json::json!({"Fraction": 1e99});
+        ws.restore_scrolling(bad);
+        assert!(ws.scrolling.is_none());
+        ws.containers_mut().swap(1, 2);
+        ws.restore_scrolling(saved);
+        assert!(ws.scrolling.is_none());
     }
 
     /// A workspace of containers of one window each, with window handles from `first` on.

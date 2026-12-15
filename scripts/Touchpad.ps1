@@ -1,5 +1,28 @@
 $portableTouchpadKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad'
 
+function Assert-PortableTouchpadValues($Values, [switch] $AllowMissing) {
+    if ($Values -isnot [Collections.IDictionary] -or !$Values.Count) { throw 'Missing touchpad settings.' }
+    foreach ($name in $Values.Keys) {
+        if ($name -notmatch '\A(Three|Four)Finger(SlideEnabled|TapEnabled|(Up|Down|Left|Right)(KeyParams)?|TapKeyParams)\z') {
+            throw "Unexpected touchpad setting $name."
+        }
+        $value = $Values[$name]
+        if ($AllowMissing -and $null -eq $value) { continue }
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt [int]::MinValue -or $value -gt [int]::MaxValue) {
+            throw "Invalid touchpad value for $name."
+        }
+    }
+}
+
+function Assert-PortableTouchpadRecord($Record) {
+    Assert-PortableTouchpadValues $Record.Applied
+    Assert-PortableTouchpadValues $Record.Previous -AllowMissing
+    if ($Record.Applied.Count -ne $Record.Previous.Count) { throw 'Incomplete touchpad record.' }
+    foreach ($key in $Record.Applied.Keys) {
+        if (!$Record.Previous.Contains($key)) { throw 'Missing previous touchpad setting.' }
+    }
+}
+
 function Get-PortableTouchpadSettings {
     param([string[]] $Names)
     $settings = Get-ItemProperty -LiteralPath $portableTouchpadKey -ErrorAction SilentlyContinue
@@ -12,11 +35,9 @@ function Get-PortableTouchpadSettings {
 
 function Set-PortableTouchpadSettings {
     param([System.Collections.IDictionary] $Values)
+    Assert-PortableTouchpadValues $Values -AllowMissing
     if (!(Test-Path -LiteralPath $portableTouchpadKey)) { $null = New-Item -Path $portableTouchpadKey }
     foreach ($name in ($Values.Keys | Sort-Object { [int]($_ -like '*SlideEnabled') })) {
-        if ($name -notmatch '^(Three|Four)Finger(SlideEnabled|TapEnabled|(Up|Down|Left|Right)(KeyParams)?|TapKeyParams)$') {
-            throw "Unexpected touchpad setting $name."
-        }
         $value = $Values[$name]
         if ($null -eq $value) {
             Remove-ItemProperty -LiteralPath $portableTouchpadKey -Name $name -ErrorAction SilentlyContinue

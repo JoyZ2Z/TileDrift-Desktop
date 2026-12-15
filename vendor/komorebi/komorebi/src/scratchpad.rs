@@ -396,7 +396,11 @@ pub(crate) fn reveal_member(h: isize) -> bool {
         return false;
     }
     let shell_hidden = crate::HIDDEN_HWNDS.lock().contains(&h);
-    !shell_hidden || Window::from(h).restore_real(false)
+    if !shell_hidden {
+        return true;
+    }
+    let _pause = crate::window::DwmTransitionPause::for_scratchpad(h);
+    Window::from(h).restore_real(false)
 }
 
 // Remove only this member. Never change focus in a workspace where a
@@ -651,7 +655,11 @@ impl WindowManager {
             crate::windows_api::chromium::forget(h);
             crate::border_manager::hide_border(h);
         } else {
-            if !win.try_hide(true) {
+            let hidden = {
+                let _pause = crate::window::DwmTransitionPause::for_scratchpad(h);
+                win.try_hide(true)
+            };
+            if !hidden {
                 return Ok(());
             }
             if !exclude_parked(h) && win.is_visible() {
@@ -774,6 +782,7 @@ impl WindowManager {
         }
         let restored = reveal_member(h);
         if restored && w.is_miminized() {
+            let _pause = crate::window::DwmTransitionPause::for_scratchpad(h);
             WindowsApi::restore_window(h);
         }
         if !self.scratchpad.owns(h) {

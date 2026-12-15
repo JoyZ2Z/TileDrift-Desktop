@@ -23,6 +23,23 @@ fn visible_ids(space: &ScrollingSpace<u32>) -> Vec<u32> {
 }
 
 #[test]
+fn touching_columns_share_one_pixel_boundary_during_a_fractional_pan() {
+    let view = komorebi_scrolling::Viewport {
+        width: 1366,
+        ..VIEW
+    };
+    let mut space = ScrollingSpace::new(options(1.0), view);
+    for (id, fraction) in [1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().enumerate() {
+        space.add_column(id, Some(id), Some(ColumnWidth::Proportion(fraction)), false);
+    }
+    space.focus(&0);
+    space.pan_within_view(-1365.5);
+    let tiles = space.layout();
+    assert_eq!(tiles[2].rect.x, 1);
+    assert_eq!(tiles[1].rect.right(), tiles[2].rect.x);
+}
+
+#[test]
 fn a_pan_moves_the_strip_by_exactly_what_it_is_given_and_nothing_else() {
     let mut space = strip(options(0.25), 8);
     assert_eq!(space.view_offset(), 1200.0);

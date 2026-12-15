@@ -63,7 +63,7 @@ Drag outward to widen and inward to narrow, whether you grab a border or use Lef
 
 **Switch by recency.** Suppose you used a music player, then a file manager, then WeChat. Press Win+<kbd>&#96;</kbd> and release Win to return to the file manager. Repeat to return to WeChat. To go straight from WeChat to the player, hold Win, tap <kbd>&#96;</kbd> twice and release Win. The next Win+<kbd>&#96;</kbd> takes you back to WeChat.
 
-Icons stay in the order you added them. Only the newly shown icon bounces. Scratchpad checks that the incoming window is visible before hiding the previous one. It skips unavailable members. Windows handles showing and hiding the windows, so a window may appear without an opening animation.
+Icons stay in the order you added them. Only the newly shown icon bounces. Scratchpad checks that the incoming window is visible before hiding the previous one. It skips unavailable members. Scratchpad temporarily disables Windows transitions for the window being shown or hidden. Apps may still draw their own animations.
 
 Separate configuration rules add WeChat and LX Music on launch. By default, using Alt+Tab to switch from a float to a tile hides Scratchpad windows and minimizes ordinary floats on the workspace you left. Clicking a tile leaves floats on top.
 
@@ -83,6 +83,8 @@ The key change above is a preview. Add `-Apply` to write it, then use Alt+O to r
 
 ## Verify and restore
 
+When you restart Komorebi normally during the same Windows session, Scrolling tries to restore custom widths, full-width columns and vertical splits. If windows or their owning processes no longer match, the workspace falls back to its configured layout. Saved window records omit window titles.
+
 Open PowerShell 7 in the **installation directory**. The bundled scripts use that directory automatically. From a matching repository checkout, pass `-Root <install-directory>` for a custom location.
 
 Restore checks the desktop components against the installation record. The daemon and hotkey script must match for Scratchpad cycling. If they are mismatched, restore stops before changing sign-in tasks. Edits to the taskbar and icon animation files trigger a warning and are kept. For upgrades, install in a new directory and migrate your personal settings.
@@ -95,6 +97,8 @@ To transfer the rules saved with Win+1, back up `%LOCALAPPDATA%\komorebi\scratch
 | Restore sign-in tasks and touchpad mappings | `.\Restore-Startup.ps1` |
 | Stop this desktop, remove its sign-in tasks and restore previous gestures while keeping installed files | `.\Remove-Startup.ps1` |
 
-Back up `profiles` before upgrading. On a new PC, clone the repository and run `setup.cmd`. The restore script needs an existing installation.
+New installations use a console-free launcher for YASB. If startup verification fails during installation or recovery, the script attempts to roll back the sign-in task and touchpad changes from that run. It keeps the installation directory and logs.
+
+Back up `profiles` before upgrading. On a new PC, clone the repository and run `setup.cmd`. Use the restore script bundled with your installed version.
 
 [Build and recovery details](docs/guide.md#检查与恢复) · [Offline tests](docs/guide.md#稳定性和验证) · [Upstream versions and licenses](docs/guide.md#上游版本与许可)

@@ -19,11 +19,9 @@ $cli = Join-Path $bin komorebic.exe
 $taskHostPath = Join-Path $bin KomorebiStartup.exe
 
 if ($Mode -eq 'Start' -and !$ManagedStartup) {
-    $task = Get-ScheduledTask -TaskPath '\' -TaskName 'Komorebi DWM' -ErrorAction SilentlyContinue
+    . "$root/scripts/Startup.ps1"
+    $task = Get-OwnedPortableTask $root 'Komorebi DWM'
     if ($task) {
-        if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $taskHostPath) {
-            throw 'The Komorebi DWM task belongs to a different installation.'
-        }
         if ($task.State -ne 'Running') { Start-ScheduledTask -InputObject $task }
     } else {
         Start-HiddenProgram $taskHostPath | Out-Null
@@ -50,12 +48,14 @@ if ($Mode -eq 'Stop' -and !$ManagedCleanup) {
     }
 }
 
-$env:KOMOREBI_CONFIG_HOME = $profile
-$env:WHKD_CONFIG_HOME = $profile
-$env:Path = "$bin;$PSHOME;$env:Path"
-$env:RUST_LOG = 'warn'
-$env:KOMOREBI_TRIAL_LOG_DIR = Join-Path $root logs
-$null = New-Item -ItemType Directory -Path $env:KOMOREBI_TRIAL_LOG_DIR -Force
+$environment = @{
+    KOMOREBI_CONFIG_HOME = $profile
+    WHKD_CONFIG_HOME = $profile
+    Path = "$bin;$PSHOME;$env:Path"
+    RUST_LOG = 'warn'
+    KOMOREBI_TRIAL_LOG_DIR = Join-Path $root logs
+}
+$original = @{}
 
 $mutex = [Threading.Mutex]::new($false, 'Local\PortableKomorebiDesktopLifecycle')
 $locked = $false
@@ -65,6 +65,14 @@ $newBridge = $null
 try {
     try { $locked = $mutex.WaitOne(15000) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (!$locked) { throw 'Another desktop startup operation is still running.' }
+
+    # Install/restore may invoke Health repeatedly in the same PowerShell process.
+    foreach ($key in $environment.Keys) {
+        $original[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key, $environment[$key])
+    }
+    try { $null = New-Item -ItemType Directory -Path $env:KOMOREBI_TRIAL_LOG_DIR -Force }
+    catch { Write-Warning $_ }
 
     $daemon = Get-DesktopProcess komorebi $daemonPath
     $hotkeys = Get-DesktopProcess whkd $hotkeyPath
@@ -82,18 +90,26 @@ try {
         return
     }
     if ($Mode -eq 'Stop') {
+        $failures = [Collections.Generic.List[string]]::new()
         if ($bridge) {
-            $null = Invoke-HiddenProgram $bridgePath @('--stop')
-            if (!$bridge.WaitForExit(5000)) { throw 'The gesture bridge did not stop.' }
+            try {
+                $null = Invoke-HiddenProgram $bridgePath @('--stop')
+                if (!$bridge.WaitForExit(5000)) { throw 'The gesture bridge did not stop.' }
+            } catch { $failures.Add($_.Exception.Message) }
         }
         if ($hotkeys) {
-            Stop-Process -InputObject $hotkeys
-            if (!$hotkeys.WaitForExit(3000)) { throw 'whkd did not stop.' }
+            try {
+                Stop-Process -InputObject $hotkeys
+                if (!$hotkeys.WaitForExit(3000)) { throw 'whkd did not stop.' }
+            } catch { $failures.Add($_.Exception.Message) }
         }
         if ($daemon) {
-            $null = Invoke-HiddenProgram $cli @('stop')
-            if (!$daemon.WaitForExit(10000)) { throw 'Komorebi did not stop.' }
+            try {
+                $null = Invoke-HiddenProgram $cli @('stop')
+                if (!$daemon.WaitForExit(10000)) { throw 'Komorebi did not stop.' }
+            } catch { $failures.Add($_.Exception.Message) }
         }
+        if ($failures.Count) { throw ($failures -join ' ') }
         return
     }
 
@@ -109,7 +125,8 @@ try {
     }
 
     if (!$daemon) {
-        $newDaemon = Start-HiddenProgram $daemonPath @("--config=$profile/komorebi.json", '--workspace-animation')
+        $stateFile = Join-Path ([IO.Path]::GetTempPath()) 'komorebi.state.json'
+        $newDaemon = Start-HiddenProgram $daemonPath @(Get-PortableDaemonArguments "$profile/komorebi.json" $stateFile)
         $daemon = $newDaemon
     }
     $ready = $false
@@ -142,17 +159,25 @@ try {
     if ($newBridge) { $bridge = $newBridge }
     [IO.File]::WriteAllText($ManagedResult, "$($daemon.Id),$($hotkeys.Id),$($bridge.Id)")
 } catch {
-    "[{0:o}] {1}" -f [DateTime]::Now, $_.Exception.Message |
-        Add-Content -LiteralPath "$root/logs/komorebi-startup-errors.txt"
-    if ($newBridge -and !$newBridge.HasExited) {
-        try { $null = Invoke-HiddenProgram $bridgePath @('--stop') } catch { Write-Warning $_ }
-    }
-    if ($newKeys -and !$newKeys.HasExited) { Stop-Process -InputObject $newKeys }
-    if ($newDaemon -and !$newDaemon.HasExited) {
-        try { $null = Invoke-HiddenProgram $cli @('stop') } catch { Write-Warning $_ }
-    }
-    throw
+    $failure = $_
+    try {
+        "[{0:o}] {1}" -f [DateTime]::Now, $failure.Exception.Message |
+            Add-Content -LiteralPath "$root/logs/komorebi-startup-errors.txt"
+    } catch { Write-Warning $_ }
+    try {
+        if ($newBridge -and !$newBridge.HasExited) { $null = Invoke-HiddenProgram $bridgePath @('--stop') }
+    } catch { Write-Warning $_ }
+    try {
+        if ($newKeys -and !$newKeys.HasExited) { Stop-Process -InputObject $newKeys }
+    } catch { Write-Warning $_ }
+    try {
+        if ($newDaemon -and !$newDaemon.HasExited) { $null = Invoke-HiddenProgram $cli @('stop') }
+    } catch { Write-Warning $_ }
+    throw $failure
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
+    foreach ($key in $original.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $original[$key])
+    }
 }

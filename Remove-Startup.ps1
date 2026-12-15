@@ -13,8 +13,9 @@ if (!(Test-Path -LiteralPath $log)) { throw 'The installation record was not fou
 . "$PSScriptRoot/scripts/Touchpad.ps1"
 . "$PSScriptRoot/scripts/Startup.ps1"
 $record = Get-Content -LiteralPath $log -Raw | ConvertFrom-Json -AsHashtable
-$previous = if ($record.Contains('Previous')) { $record.Previous } else { $record }
-$applied = if ($record.Contains('Applied')) { $record.Applied } else { @{ FourFingerSlideEnabled=0 } }
+Assert-PortableTouchpadRecord $record
+$previous = $record.Previous
+$applied = $record.Applied
 $owned = @(foreach ($name in 'Komorebi DWM', 'YASB Reborn') { Get-OwnedPortableTask $rootPath $name })
 if (!$PSCmdlet.ShouldProcess($rootPath, 'Stop this installation, remove its logon tasks, and restore the touchpad setting')) { return }
 

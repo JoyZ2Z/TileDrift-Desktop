@@ -1995,6 +1995,32 @@ mod scrolling_handoff_tests {
     }
 
     #[test]
+    fn scratchpad_transitions_are_scoped_to_one_live_window() {
+        use crate::window::{DwmTransitionPause, InitialPlacement, Window};
+
+        let pane = HiddenPane::new(Rect {
+            left: -1000,
+            top: -1000,
+            right: 128,
+            bottom: 96,
+        });
+        let h = pane.id();
+        {
+            let _initial = InitialPlacement::begin(Window::from(h));
+            assert!(DwmTransitionPause::for_scratchpad(h).is_none());
+        }
+        for _ in 0..8 {
+            let pause = DwmTransitionPause::for_scratchpad(h);
+            assert!(pause.is_some());
+            assert!(!WindowsApi::is_window_visible(h));
+        }
+        let pause = DwmTransitionPause::for_scratchpad(h);
+        drop(pane);
+        drop(pause);
+        assert!(DwmTransitionPause::for_scratchpad(h).is_none());
+    }
+
+    #[test]
     fn scrolling_pan_keeps_old_panes_until_both_replacements_reach_the_view() {
         use windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
         // SAFETY: This is the test's own thread and the fixture uses the same

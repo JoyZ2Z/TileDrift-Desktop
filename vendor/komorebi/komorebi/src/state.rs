@@ -67,6 +67,10 @@ pub struct State {
     restart_minimized: Vec<(usize, usize, isize, u32, MinimizedOrigin)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) restart_pad: Vec<crate::scratchpad::RestartMember>,
+    // Decode each optional strip separately so a bad one cannot invalidate the session.
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub(crate) restart_scrolling: serde_json::Value,
     pub is_paused: bool,
     pub resize_delta: i32,
     pub new_window_behaviour: WindowContainerBehaviour,
@@ -113,6 +117,9 @@ impl State {
         state.restart_pad = wm.scratchpad.for_restart();
         for (m, monitor) in wm.monitors().iter().enumerate() {
             for (w, ws) in monitor.workspaces().iter().enumerate() {
+                if let Some(strip) = ws.scrolling_for_restart() {
+                    state.restart_scrolling[format!("{m}:{w}")] = strip;
+                }
                 for (&hwnd, &origin) in &ws.minimized_origins {
                     let window = crate::Window::from(hwnd);
                     let pid = window.process_id();
@@ -400,6 +407,7 @@ impl From<&WindowManager> for State {
             scratchpad: wm.scratchpad.handles(),
             restart_minimized: Vec::new(),
             restart_pad: Vec::new(),
+            restart_scrolling: serde_json::Value::Null,
             is_paused: wm.is_paused,
             work_area_offset: wm.work_area_offset,
             resize_delta: wm.resize_delta,

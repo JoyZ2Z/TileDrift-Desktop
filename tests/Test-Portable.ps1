@@ -14,12 +14,12 @@ if (!$bar.Contains('if (inPad && collapsed)') -or $bar.Contains('@@RUNTIME@@')) 
 }
 if ($Built) {
     $manifest = Get-Content -Raw -LiteralPath "$Root/runtime/desktop-core.json" | ConvertFrom-Json -AsHashtable
-    if ($manifest.Contract -cne 'desktop-scratchpad-v4') { throw 'Old desktop contract' }
+    if ($manifest.Contract -cne 'desktop-core-v5') { throw 'Old desktop contract' }
     $motion = Get-DesktopMotionIdentity $Root
     foreach ($key in $motion.Keys) {
         if ($manifest.Motion[$key] -ne $motion[$key]) { throw "Unexpected installed motion profile: $key" }
     }
-    foreach ($name in 'Hotkeys','BarLauncher','Client','HiddenClient','Komorebi','WindowAction') {
+    foreach ($name in 'Hotkeys','Whkd','StartupScript','Runtime','BarHost','BarLauncher','Client','HiddenClient','Komorebi','WindowAction') {
         if ($manifest[$name] -notmatch '^[a-f0-9]{64}$') { throw "Missing desktop checksum for $name" }
     }
     foreach ($file in 'Restore-Startup.ps1','Remove-Startup.ps1','scripts/Startup.ps1','scripts/Touchpad.ps1','scripts/Native.ps1','runtime/AltResize.ahk') {

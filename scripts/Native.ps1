@@ -1,3 +1,12 @@
+function Get-PortableDaemonArguments([string] $Config, [string] $StatePath) {
+    "--config=$Config"
+    '--workspace-animation'
+    if ([IO.File]::Exists($StatePath) -and
+        [IO.File]::GetLastWriteTimeUtc($StatePath) -lt [DateTime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64)) {
+        '--clean-state'
+    }
+}
+
 function Start-HiddenProgram {
     param(
         [Parameter(Mandatory)][string] $File,
@@ -38,6 +47,10 @@ function Invoke-HiddenProgram {
         if (!$process.WaitForExit($TimeoutMs)) {
             $process.Kill($true)
             throw "$(Split-Path $File -Leaf) timed out."
+        }
+        # A detached descendant can inherit a pipe past the parent's exit.
+        if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr), 2000)) {
+            throw "$(Split-Path $File -Leaf) did not close its output streams."
         }
         if ($process.ExitCode -notin $SuccessCodes) {
             throw "$(Split-Path $File -Leaf) exited with $($process.ExitCode). $($stderr.Result.Trim()) $($stdout.Result.Trim())"

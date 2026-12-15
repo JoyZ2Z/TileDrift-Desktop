@@ -37,15 +37,16 @@ if ($shouldRegister) {
         }
     }
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    if (Get-Process -Name komorebi,yasb,whkd,KomorebiTouchpadPan,KomorebiStartup -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) {
+    if (Get-Process -Name komorebi,yasb,whkd,KomorebiTouchpadPan,KomorebiStartup,YasbStartup -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) {
         throw 'Close existing Komorebi, YASB, whkd and gesture bridge instances first.'
     }
 }
 
-$stage = Join-Path $parent ('kd-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+$stage = Join-Path $parent ('kd-' + [guid]::NewGuid().ToString('N').Substring(0,12))
+$null = New-Item -ItemType Directory -Path $stage -ErrorAction Stop
 $cache = Join-Path $parent 'KomoDesk-build-cache'
 $null = New-Item -ItemType Directory -Path "$stage/runtime/bin","$stage/profiles","$stage/scripts","$stage/yasb/app","$stage/fonts" -Force
-Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/KomorebiStartup.cs","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/Start-Yasb.ps1","$PSScriptRoot/runtime/FocusScrollingColumn.ps1","$PSScriptRoot/runtime/AltResize.ahk" -Destination "$stage/runtime"
+Copy-Item -LiteralPath "$PSScriptRoot/runtime/WorkspacePanTrial.ps1","$PSScriptRoot/runtime/KomorebiStartup.cs","$PSScriptRoot/runtime/TouchpadPan.cs","$PSScriptRoot/runtime/YasbStartup.cs","$PSScriptRoot/runtime/FocusScrollingColumn.ps1","$PSScriptRoot/runtime/AltResize.ahk" -Destination "$stage/runtime"
 Copy-Item -LiteralPath "$PSScriptRoot/scripts/Native.ps1","$PSScriptRoot/scripts/Startup.ps1","$PSScriptRoot/scripts/Touchpad.ps1" -Destination "$stage/scripts"
 Copy-Item -LiteralPath "$PSScriptRoot/komodesk.ps1","$PSScriptRoot/Restore-Startup.ps1","$PSScriptRoot/Remove-Startup.ps1" -Destination $stage
 Copy-Item -LiteralPath "$PSScriptRoot/templates/windows-touchpad.json" -Destination "$stage/profiles"
@@ -62,16 +63,23 @@ try {
         $bridgeExe = Join-Path $stage 'runtime/bin/KomorebiTouchpadPan.exe'
         $null = Invoke-HiddenProgram $compiler @('/nologo','/target:winexe','/optimize+','/r:System.Windows.Forms.dll',"/out:$bridgeExe",$bridgeSource) -TimeoutMs 60000
         $null = Invoke-HiddenProgram $bridgeExe @('--self-test')
-        $startupSource = Join-Path $stage 'runtime/KomorebiStartup.cs'
-        $startupExe = Join-Path $stage 'runtime/bin/KomorebiStartup.exe'
-        $null = Invoke-HiddenProgram $compiler @('/nologo','/target:winexe','/platform:x64','/optimize+',"/out:$startupExe",$startupSource) -TimeoutMs 60000
+        foreach ($hostName in 'KomorebiStartup','YasbStartup') {
+            $startupSource = Join-Path $stage "runtime/$hostName.cs"
+            $startupExe = Join-Path $stage "runtime/bin/$hostName.exe"
+            $null = Invoke-HiddenProgram $compiler @('/nologo','/target:winexe','/platform:x64','/optimize+',"/out:$startupExe",$startupSource) -TimeoutMs 60000
+        }
         Write-Host 'Staging YASB 3.0.0 Dev 6c57d5f0...'
         Install-YasbRuntime $cache "$stage/yasb/app" $YasbMsi $PythonExe
         Get-DesktopFonts $cache "$stage/fonts"
         Write-DesktopManifest $stage
     }
     Assert-DesktopPayload -Root $stage -ProfilesOnly:$PrepareOnly
-    Move-Item -LiteralPath $stage -Destination $Root
+    # A concurrent install must not turn the final rename into a nested copy.
+    $source = Get-Item -LiteralPath $stage
+    if ($source.Parent.FullName -ne $parent -or $source.LinkType -or (Split-Path $Root) -ne $parent) {
+        throw 'Unexpected staging directory.'
+    }
+    [IO.Directory]::Move($source.FullName, $Root)
 } catch {
     Write-Warning "Setup stopped. The staging directory for inspection is $stage."
     throw
@@ -82,33 +90,11 @@ if (!$shouldRegister) {
     return
 }
 
-Install-DesktopFonts "$Root/fonts"
 $touchpadSettings = Get-Content -LiteralPath "$Root/profiles/windows-touchpad.json" -Raw | ConvertFrom-Json -AsHashtable
-$previousTouchpad = Get-PortableTouchpadSettings $touchpadSettings.Keys
-[ordered]@{ Previous=$previousTouchpad; Applied=$touchpadSettings } |
-    ConvertTo-Json | Set-Content -LiteralPath "$Root/previous-touchpad.json"
-
-$actions = Get-PortableStartupActions $Root
-$registered = [Collections.Generic.List[string]]::new()
-$applyingTouchpad = $false
-try {
-    foreach ($name in $taskNames) {
-        $null = Register-PortableStartupTask $name $actions[$name]
-        $registered.Add($name)
-    }
-    $applyingTouchpad = $true
-    Set-PortableTouchpadSettings $touchpadSettings
-} catch {
-    try {
-        if ($applyingTouchpad) { Set-PortableTouchpadSettings $previousTouchpad }
-    } finally {
-        foreach ($name in $registered) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
-    }
-    throw
-}
+Assert-PortableTouchpadValues $touchpadSettings
+$record = [ordered]@{ Previous=(Get-PortableTouchpadSettings $touchpadSettings.Keys); Applied=$touchpadSettings }
+Assert-PortableTouchpadRecord $record
+$record | ConvertTo-Json | Set-Content -LiteralPath "$Root/previous-touchpad.json"
+Install-DesktopFonts "$Root/fonts"
+Set-PortableStartup $Root $record -NewInstall -NoStart:$NoStart
 Write-Host "Configured at $Root"
-if (!$NoStart) {
-    Start-ScheduledTask -TaskName $taskNames[0]
-    Start-ScheduledTask -TaskName $taskNames[1]
-    Wait-DesktopReady $Root
-}

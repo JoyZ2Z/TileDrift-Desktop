@@ -435,7 +435,7 @@ fn check(
         return Err("a key is in the strip twice".into());
     }
 
-    // columns do not overlap, and the space between them is the gap, give or take rounding. Tiles
+    // Columns share a pixel boundary, so the gap must be exact even during a pan. Tiles
     // of a column are one above the other with a gap between, or none if it is fullscreen
     for pair in layout.windows(2) {
         if pair[1].rect.x == pair[0].rect.x {
@@ -454,7 +454,7 @@ fn check(
         }
 
         let between = pair[1].rect.x - pair[0].rect.right();
-        if (between - gaps).abs() > 1 {
+        if between != gaps {
             return Err(format!(
                 "there are {between} pixels between columns {} and {}, and the gap is {gaps}",
                 pair[0].id, pair[1].id

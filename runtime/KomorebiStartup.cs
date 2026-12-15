@@ -218,6 +218,8 @@ internal static class KomorebiStartup
                 child.Kill();
                 throw new InvalidOperationException(args + " timed out");
             }
+            if (!System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { output, error }, 2000))
+                throw new InvalidOperationException(args + " output did not close");
             if (child.ExitCode != 0) throw new InvalidOperationException(args + ": " + error.Result.Trim());
             return output.Result;
         }
@@ -353,12 +355,17 @@ internal static class KomorebiStartup
     private static Process OpenProcess(string id, string name)
     {
         var process = Process.GetProcessById(int.Parse(id));
-        using (var current = Process.GetCurrentProcess())
+        try
         {
-            if (process.SessionId == current.SessionId && process.ProcessName == name) return process;
+            using (var current = Process.GetCurrentProcess())
+            {
+                if (process.SessionId == current.SessionId && process.ProcessName == name &&
+                    String.Equals(process.MainModule.FileName, Path.Combine(Bin, name + ".exe"),
+                        StringComparison.OrdinalIgnoreCase)) return process;
+            }
+            throw new InvalidOperationException("Expected process was not started: " + name);
         }
-        process.Dispose();
-        throw new InvalidOperationException("Expected process was not started: " + name);
+        catch { process.Dispose(); throw; }
     }
 
     private static readonly object LogLock = new object();
