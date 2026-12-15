@@ -15,7 +15,8 @@ listen=method('event_listener','_listen')
 receive=method('workspaces','_receive')
 def run(phases,active=None):
     result=[]
-    feed=NS(_stopping=False,_closed=False,_users=1,state=None,viewport_state=None,_publish=NS(isActive=lambda:True))
+    feed=NS(_stopping=False,_closed=False,_users=1,state=None,viewport_state=None,
+            _commit_target=None,_publish=NS(isActive=lambda:True))
     def emit(value):
         receive(feed,value)
         result.append((feed.viewport_state or {}).get('i'))
@@ -41,6 +42,57 @@ assert run([None,'Begin',None,'Begin','End'])==[0,0,0,0,4,None]
 # A new snapshot repairs a lost terminal event without unfreezing mid-gesture.
 assert run([None,'Begin',None,None],[False,True,True,False])==[0,0,0,3,None]
 assert run([None,None,None],[False,True,False])==[0,0,2,None]
+
+# Replay a missing gesture commit, a healthy stream, and a newer snapshot
+# which overtakes the off-thread query.
+position = method("workspaces", "_workspace_position")
+note = method("workspaces", "note_workspace_commit")
+recover = method("workspaces", "_recover_commit")
+def snapshot(desk, pan=False):
+    return dict(monitors=dict(focused=0, elements=[dict(workspaces=dict(
+        focused=desk, elements=[{}, {}, {}]))]), pan_active=pan)
+for case in ("healthy", "lost", "cancelled", "overtaken", "closed", "reversed", "replaced"):
+    actions, answers = [], []
+    timer = NS(start=lambda:actions.append("arm"), stop=lambda:actions.append("cancel"),
+               isActive=lambda:False)
+    listener = NS(stop=lambda:actions.append("resubscribe"))
+    feed = NS(state=snapshot(0),viewport_state=None,_closed=False,_users=1,_stopping=False,
+              _commit_target=None,_commit_timeout=timer,_querying_commit=False,_commit_revision=0,_listener=listener,
+              _publish=NS(isActive=lambda:True),client=NS(query_state=lambda:None))
+    feed._receive = lambda value: receive(feed,value)
+    for func in (note, recover, receive):
+        func.__globals__["_workspace_position"] = position
+    recover.__globals__["run_in_worker"] = lambda query, done, _: answers.append(done)
+    note(feed,1)
+    assert feed._commit_target == (0,1) and actions == ["arm"]
+    if case == "healthy":
+        receive(feed,snapshot(1))
+    recover(feed)
+    if case == "healthy":
+        assert not answers and actions == ["arm","cancel"]
+        continue
+    assert len(answers) == 1
+    if case == "overtaken":
+        receive(feed,snapshot(2))
+    if case == "closed":
+        feed._closed = True
+    if case == "reversed":
+        note(feed, 2)  # workspace 1 -> 0, before the query for 0 -> 1 returns
+        assert feed._commit_target is None
+    if case == "replaced":
+        note(feed, 3)  # a second forward swipe
+        assert feed._commit_target == (0, 2)
+    answers[0](snapshot(0 if case == "cancelled" else 1),"")
+    expected = {"lost":1,"cancelled":0,"overtaken":2,"closed":0,"reversed":0,"replaced":0}[case]
+    assert position(feed.state)[1] == expected
+    assert ("resubscribe" in actions) == (case == "lost")
+    if case == "replaced":
+        recover(feed)
+        answers[1](snapshot(2), "")
+        assert position(feed.state)[1] == 2 and actions.count("resubscribe") == 1
+assert position(snapshot(-1)) is None
+assert position(snapshot(3)) is None
+print("Gesture commit recovery, reversal, stale callbacks and shutdown passed")
 
 project = method("workspaces", "_stack_snapshot")
 ring = lambda *a: {"elements": list(a), "focused": len(a) - 1}

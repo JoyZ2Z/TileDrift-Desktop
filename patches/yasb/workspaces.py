@@ -61,6 +61,22 @@ def _pad_icons(members, windows, revision):
     ]
 
 
+def _workspace_position(state: KomorebiNode | None) -> tuple[int, int, int] | None:
+    try:
+        monitors = state["monitors"]
+        monitor = monitors["focused"]
+        if type(monitor) is not int or monitor < 0:
+            return None
+        workspaces = monitors["elements"][monitor]["workspaces"]
+        focused = workspaces["focused"]
+        count = len(workspaces["elements"])
+        if type(focused) is not int or not 0 <= focused < count:
+            return None
+        return monitor, focused, count
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
 class _WorkspaceFeed(QObject):
     """The one komorebi subscription every workspace widget shares, running while at least one exists."""
 
@@ -77,6 +93,13 @@ class _WorkspaceFeed(QObject):
         self._closed = False
         self._focus_pending: tuple[int, int] | None = None
         self._focusing = False
+        self._commit_target: tuple[int, int] | None = None
+        self._querying_commit = False
+        self._commit_revision = 0
+        self._commit_timeout = QTimer(self)
+        self._commit_timeout.setSingleShot(True)
+        self._commit_timeout.setInterval(650)
+        self._commit_timeout.timeout.connect(self._recover_commit)
         # A burst of events is published once
         self._publish = QTimer(self)
         self._publish.setSingleShot(True)
@@ -126,6 +149,11 @@ class _WorkspaceFeed(QObject):
         if self.state is None and snapshot is not None and elements:
             logger.info("Workspace snapshot accepted for YASB pid=%d monitors=%d", os.getpid(), len(elements))
         self.state = snapshot
+        if self._commit_target is not None:
+            position = _workspace_position(snapshot)
+            if snapshot is None or (position is not None and position[:2] == self._commit_target):
+                self._commit_target = None
+                self._commit_timeout.stop()
         if snapshot is None or not snapshot.get("_yasb_pan_in_progress", False):
             self.viewport_state = snapshot
         if snapshot is None:
@@ -133,7 +161,64 @@ class _WorkspaceFeed(QObject):
         if not self._publish.isActive():
             self._publish.start()
 
+    def note_workspace_commit(self, route: int) -> None:
+        if self._closed or not self._users or self._stopping:
+            return
+        position = _workspace_position(self.state)
+        if position is None:
+            return
+        monitor, current, count = position
+        source = route >> 1
+        if count < 2 or not 0 <= source < count:
+            return
+        step = 1 if route & 1 else -1
+        target = (source + step) % count
+        # A quick reverse can land on the displayed workspace while a
+        # query for the previous gesture is still in flight.
+        self._commit_revision += 1
+        if current == target:
+            self._commit_target = None
+            self._commit_timeout.stop()
+            return
+        self._commit_target = (monitor, target)
+        self._commit_timeout.start()
+
+    @pyqtSlot()
+    def _recover_commit(self) -> None:
+        if self._closed or self._stopping or self._commit_target is None or self._querying_commit:
+            return
+        self._commit_target = None
+        before = self.state
+        revision = self._commit_revision
+        self._querying_commit = True
+
+        def recovered(result: object, _error: str) -> None:
+            self._querying_commit = False
+            if self._closed or not self._users or self._stopping:
+                return
+            snapshot = as_node(result)
+            position = _workspace_position(snapshot)
+            previous = _workspace_position(before)
+            # An in-flight query cannot replace a newer pipe snapshot. Only
+            # the daemon can say where the gesture actually landed.
+            if (self._commit_revision == revision and self.state is before
+                    and snapshot is not None and position is not None
+                    and previous is not None and position[:2] != previous[:2]
+                    and not snapshot.get("pan_active", False)):
+                logger.info("Workspace notification missed for YASB pid=%d; resubscribing", os.getpid())
+                self._receive(snapshot)
+                if self._listener is not None:
+                    self._stopping = True
+                    self._listener.stop()
+            if self._commit_target is not None and not self._commit_timeout.isActive():
+                self._commit_timeout.start()
+
+        run_in_worker(self.client.query_state, recovered, "Could not recover workspace state.")
+
     def _stop(self) -> None:
+        self._commit_revision += 1
+        self._commit_target = None
+        self._commit_timeout.stop()
         self.state = None
         self.viewport_state = None
         self._focus_pending = None

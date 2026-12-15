@@ -401,7 +401,11 @@ def deferred_sources(source_zip: Path):
         appbar = appbar.replace(branch, """                if WM_PAN and msg.message == WM_PAN:
                     bar = self._bars.get(msg.hwnd)
                     if bar is not None and 0 <= msg.wParam <= 262143 and 0 <= msg.lParam <= 10002:
-                        bar.workspacePan.emit(msg.wParam & 65535, msg.lParam)
+                        route = msg.wParam & 65535
+                        bar.workspacePan.emit(route, msg.lParam)
+                        if msg.lParam == 10001:
+                            from core.services.komorebi.workspaces import workspace_feed
+                            workspace_feed().note_workspace_commit(route)
                         if (fade := self._fades.get(msg.hwnd)) is not None:
                             fade.pan(msg.wParam >> 16, msg.lParam)
                 elif WM_SHELL_FOCUS and msg.message == WM_SHELL_FOCUS and msg.wParam in (4, 0x8004):
