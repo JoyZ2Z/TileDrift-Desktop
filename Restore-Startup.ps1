@@ -13,7 +13,7 @@ $Root = [IO.Path]::GetFullPath($Root)
 # Verify the existing build before querying or changing any logon tasks.
 Assert-DesktopPayload -Root $Root -Restoring:(!$VerifyOnly)
 if ($VerifyOnly) {
-    Write-Host "Desktop build and profiles verified at $Root. No startup settings changed."
+    Write-Host "Desktop build, Scratchpad hotkeys and required bar files verified at $Root. No startup settings changed."
     return
 }
 $actions = Get-PortableStartupActions $Root

@@ -25,13 +25,13 @@ function Use-Msvc {
     if ($program32) { $vswhere = Join-Path $program32 'Microsoft Visual Studio/Installer/vswhere.exe' }
     $install = $null
     if (Test-Path -LiteralPath $vswhere) {
-        $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $install = (Invoke-HiddenProgram $vswhere @('-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath') -TimeoutMs 30000).Trim()
     }
     if (!$install) {
         Write-Host 'Installing the MSVC C++ build tools and Windows SDK...'
         Install-WinGetPackage Microsoft.VisualStudio.2022.BuildTools @('--override','--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
         if (Test-Path -LiteralPath $vswhere) {
-            $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $install = (Invoke-HiddenProgram $vswhere @('-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath') -TimeoutMs 30000).Trim()
         }
     }
     if (!$install) { throw 'MSVC x64 was not found after installer completion.' }
@@ -62,15 +62,14 @@ function Build-Komorebi {
     }
     if (!(Test-Path -LiteralPath $rustup)) { throw 'Rustup was not found. Open a new shell and rerun setup.' }
     $toolchain = '1.96.0-x86_64-pc-windows-msvc'
-    $null = & $rustup run $toolchain rustc --version 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        & $rustup toolchain install $toolchain --profile minimal
-        if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed.' }
+    $rust = Invoke-HiddenProgram $rustup @('run',$toolchain,'rustc','--version') -TimeoutMs 30000 -SuccessCodes @(0,1)
+    if ($rust -notmatch '^rustc 1\.96\.0\b') {
+        $null = Invoke-HiddenProgram $rustup @('toolchain','install',$toolchain,'--profile','minimal') -TimeoutMs 900000
     }
     $cargo = Join-Path (Split-Path $rustup) cargo.exe
     $target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $Cache cargo }
-    & $cargo "+$toolchain" build --locked --release --manifest-path "$Repo/vendor/komorebi/Cargo.toml" --target-dir $target -p komorebi -p komorebic -p komorebic-no-console -p komorebi-shortcuts --bins
-    if ($LASTEXITCODE -ne 0) { throw 'The Komorebi build failed.' }
+    $null = Invoke-HiddenProgram $cargo @("+$toolchain",'build','--locked','--release','--manifest-path',"$Repo/vendor/komorebi/Cargo.toml",
+        '--target-dir',$target,'-p','komorebi','-p','komorebic','-p','komorebic-no-console','-p','komorebi-shortcuts','--bins') -Directory "$Repo/vendor/komorebi" -TimeoutMs 3600000
     foreach ($name in @('komorebi','komorebic','komorebic-no-console','komorebi-empty-workspace','komorebi-remember-float','komorebi-window-action','komorebi-shortcuts')) {
         Copy-Item -LiteralPath "$target/release/$name.exe" -Destination $Destination
     }
@@ -93,8 +92,8 @@ function Get-YasbPython {
         Expand-Archive -LiteralPath "$Cache/python.zip" -DestinationPath "$Cache/python" -Force
         $PythonExe = Join-Path $Cache 'python/tools/python.exe'
     }
-    & $PythonExe -c 'import struct, sys; assert sys.version_info[:2] == (3, 15) and struct.calcsize("P") == 8'
-    if ($LASTEXITCODE -ne 0) { throw 'YASB needs Python 3.15 x64.' }
+    $PythonExe = (Resolve-Path -LiteralPath $PythonExe).Path
+    $null = Invoke-HiddenProgram $PythonExe @('-c','import struct, sys; assert sys.version_info[:2] == (3, 15) and struct.calcsize("P") == 8, "YASB needs Python 3.15 x64"') -TimeoutMs 30000
     (Resolve-Path -LiteralPath $PythonExe).Path
 }
 
@@ -149,8 +148,7 @@ function Install-YasbRuntime {
         Get-ChildItem -LiteralPath $outputDir -Force | Copy-Item -Destination $Destination -Recurse
     }
     if (!(Test-Path -LiteralPath "$Destination/yasb.exe")) { throw 'No YASB executable was staged.' }
-    & $PythonExe "$PSScriptRoot/update-yasb-library.py" "$Destination/lib/library.zip" $patchDirectory @sourceArgs
-    if ($LASTEXITCODE -ne 0) { throw 'Could not apply the desktop patches to the frozen YASB app.' }
+    $null = Invoke-HiddenProgram $PythonExe (@("$PSScriptRoot/update-yasb-library.py","$Destination/lib/library.zip",$patchDirectory) + $sourceArgs) -TimeoutMs 180000
 }
 
 function Get-DesktopFonts {

@@ -26,7 +26,7 @@ cd komorebi-yasb-desktop
 
 - **只预览配置**时在克隆后用 `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` 代替最后一行。此模式只准备配置和快捷方式，不启动桌面或注册任务。
 - **使用触控板**时，三指跟手滑动需要 Windows Precision Touchpad。如果仍触发系统手势，注销后重新登录。
-- **使用左 Win、Alt+Z 和 Alt 拖动**需要另装 AutoHotkey v2。启用后，短按左 Win 用于 Scratchpad，Win+1 和 Win+2 也会被接管。用 Ctrl+Esc 或右 Win 打开开始菜单。
+- **Scratchpad 快捷键、Alt+Z 和 Alt 拖动**需要另装 AutoHotkey v2。启用后，短按左 Win、Win+1、Win+2 和 Win+· 由 Scratchpad 接管。用 Ctrl+Esc 或右 Win 打开开始菜单。
 
 已有安装时，请先阅读[升级与恢复说明](docs/guide.md#检查与恢复)，保留自己的 `profiles`。
 
@@ -41,6 +41,9 @@ cd komorebi-yasb-desktop
 | 与左邻窗合为一列 / 拆回独立列 | Alt+Shift+← / Alt+Shift+G |
 | 调整列宽 / 切换整列满宽 | 左 Alt + 鼠标左键横拖 / Alt+F |
 | 最小化当前窗口，再按还原刚才收起的窗口 | Alt+Z |
+| 收起或召回 Scratchpad | 短按左 Win |
+| 加入并记住 / 移出并忘记 | Win+1 / Win+2 |
+| 在最近两个成员之间往返 / 浏览全部成员 | Win+· 后松开 Win / 按住 Win 连点 ·（数字 1 左边的键） |
 | 只最小化当前窗口 | Alt+M |
 | 切换并记住应用的平铺或浮动 | Alt+T |
 | 临时切换平铺或浮动 | Alt+Shift+T |
@@ -60,7 +63,11 @@ cd komorebi-yasb-desktop
 
 **普通浮窗**留在原工作区。**Scratchpad** 可以跨工作区召回。按 **Win+1** 加入当前主窗口，并记住这类窗口，下次打开时自动加入。按 **Win+2** 移出，同时删除手动记住的规则。窗口保持可见并保留焦点。普通浮窗保留位置和大小，平铺窗口加入时转为浮窗，移出时尽量回到原来的排列位置。
 
-短按**左 Win** 收起或召回。**Win+·**（Esc 下方的键）按加入顺序轮换。微信和 LX Music 另有默认规则，启动时自动加入。从浮窗用 Alt+Tab 切回平铺窗口时，默认收起 Scratchpad 并最小化原工作区的普通浮窗。鼠标点回平铺窗口时，浮窗保持置顶。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
+**按最近使用顺序切换**。假设你依次用过音乐播放器、文件管理器和微信。按一次 **Win+·** 并松开 Win，就回到文件管理器。再按一次会回到微信。想从微信直接去音乐播放器，就按住 Win，连点两下 · 再松开。下一次按 Win+· 仍会回到微信。
+
+顶栏保持加入顺序，只有新展开的图标轻跳。切换时会先确认目标窗口可见，再收起旧窗口。暂时无法显示的成员会被跳过。窗口本身沿用 Windows 的显示与隐藏行为，展开时可能没有过渡动画。
+
+微信和 LX Music 另有默认规则，启动时自动加入。从浮窗用 Alt+Tab 切回平铺窗口时，默认收起 Scratchpad 并最小化原工作区的普通浮窗。鼠标点回平铺窗口时，浮窗保持置顶。详见[浮窗、白名单与焦点规则](docs/guide.md#浮窗与-scratchpad)。
 
 ## 自定义设置
 
@@ -80,7 +87,7 @@ Set-Location "$env:LOCALAPPDATA\KomoDesk"
 
 在**安装目录**打开 PowerShell 7，运行随该版本附带的脚本。自定义路径也会自动识别。从同版本仓库运行时，可用 `-Root <安装目录>` 指定目标。
 
-恢复前会核对 Komorebi 和两个命令行客户端、启动器、快捷键脚本与指南、窗口操作工具、触控板桥和 YASB 组件。请使用安装时随附的恢复脚本。个人配置仍可修改。
+恢复前会核对 Komorebi、快捷键脚本、客户端及 YASB 等组件。轮换需要配套的管理器和快捷键脚本，混用版本会中止恢复。顶栏任务栏和图标动效文件有改动时只提示，保留你的修改。升级时请在新目录安装，再迁移个人配置。
 
 换机时如需保留 Win+1 记住的规则，请另行备份 `%LOCALAPPDATA%\komorebi\scratchpad-apps.json`。默认安装不启用 TCP。手动启用时仅监听 `127.0.0.1`，连接空闲 30 秒后断开。
 

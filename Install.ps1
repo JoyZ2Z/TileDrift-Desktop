@@ -60,18 +60,15 @@ try {
         $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
         $bridgeSource = Join-Path $stage 'runtime/TouchpadPan.cs'
         $bridgeExe = Join-Path $stage 'runtime/bin/KomorebiTouchpadPan.exe'
-        & $compiler /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll "/out:$bridgeExe" $bridgeSource
-        if ($LASTEXITCODE -ne 0) { throw 'The touchpad bridge build failed.' }
+        $null = Invoke-HiddenProgram $compiler @('/nologo','/target:winexe','/optimize+','/r:System.Windows.Forms.dll',"/out:$bridgeExe",$bridgeSource) -TimeoutMs 60000
         $null = Invoke-HiddenProgram $bridgeExe @('--self-test')
         $startupSource = Join-Path $stage 'runtime/KomorebiStartup.cs'
         $startupExe = Join-Path $stage 'runtime/bin/KomorebiStartup.exe'
-        & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$startupExe" $startupSource
-        if ($LASTEXITCODE -ne 0) { throw 'The Komorebi startup host build failed.' }
+        $null = Invoke-HiddenProgram $compiler @('/nologo','/target:winexe','/platform:x64','/optimize+',"/out:$startupExe",$startupSource) -TimeoutMs 60000
         Write-Host 'Staging YASB 3.0.0 Dev 6c57d5f0...'
         Install-YasbRuntime $cache "$stage/yasb/app" $YasbMsi $PythonExe
         Get-DesktopFonts $cache "$stage/fonts"
-        # Pair the locally built daemon and bar. Editable profiles are deliberately excluded.
-        Get-DesktopCoreIdentity $stage | ConvertTo-Json | Set-Content -LiteralPath "$stage/runtime/desktop-core.json"
+        Write-DesktopManifest $stage
     }
     Assert-DesktopPayload -Root $stage -ProfilesOnly:$PrepareOnly
     Move-Item -LiteralPath $stage -Destination $Root

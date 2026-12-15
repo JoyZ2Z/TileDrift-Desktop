@@ -71,11 +71,14 @@ cd komorebi-yasb-desktop
 | 按键 | 作用 |
 | --- | --- |
 | 单按左 Win | 全部隐藏时叫出最近使用的一个，有显示的成员时收起 |
-| Win+· | 按住 Win，点按 Esc 下方、数字 1 左边的键，循环到下一个成员，每次只显示一个 |
+| Win+·，然后松开 Win | 切到上一次使用的成员。再按一次并松开，回到刚才的成员 |
+| 按住 Win，连续点按 · | 按本轮开始时的最近使用顺序逐个切换，松开 Win 确认 |
 | Win+1 | 加入并记住当前主窗口，保持显示和焦点。普通浮窗保留原位置和大小，平铺窗口转为浮窗。 |
 | Win+2 | 移出并删除相应手动规则，保持显示和焦点。普通浮窗留在原位，原先平铺的窗口尽量回到之前的布局位置。 |
 
-轮换键按实体键位置识别，无需按 Alt。它从最近使用的成员开始，按加入顺序向前轮换。例如依次加入 A、B、C 后，从 A 到 B 按一次，从 B 回 A 要再按两次。也可以直接点顶栏右侧的目标图标。
+轮换键是 Esc 下方、数字 1 左边的实体键，无需按 Alt。例如当前在 A，之前先后用过 C、B。按住 Win，点一下显示 B，再点一下显示 C。此时松开 Win，下次按 Win+· 会直接回到 A。预览过的 B 不会挤到 A 前面。顶栏图标仍按加入顺序排列，只有新展开的图标会轻跳。也可以直接点击目标图标。
+
+每轮按下时固定最近使用顺序，松开 Win 后只记住最后选中的窗口。连接断开或空闲 30 秒也会结束这轮切换。目标窗口未能显示时会保留旧窗口，轮换会跳过不可用的成员。收放使用 Windows 原生窗口操作，窗口展开时可能没有动画。
 
 Win+1 和 Win+2 使用主键盘数字行，会替代系统启动任务栏前两个应用的快捷键。Win+Esc 和 Win+空格保留系统功能。
 
@@ -114,7 +117,8 @@ Alt+Z 按显示器和工作区分别记住一个窗口，不设还原时限。�
 - 默认安装会创建 `Komorebi DWM` 和 `YASB Reborn` 两项登录任务。使用 `-NoStart` 可以延迟到下次登录再启动。已有同名任务时，先迁移或卸下旧桌面。
 - 检查 Komorebi、whkd 和触控板连接，运行 `pwsh -NoProfile -File "$env:LOCALAPPDATA\KomoDesk\runtime\WorkspacePanTrial.ps1" -Mode Health`。启动器日志为 `logs/task-launcher.log`，桌面集成日志在 `profiles/yasb`。
 - 重装系统或换电脑时，从 GitHub 克隆 `main` 后运行 `setup.cmd`，即可重建新版启动器及完整配置。升级前备份 `profiles`，其中可能包含后来写入的浮动偏好。Git 标签保留历史版本。
-- 用 `.\Restore-Startup.ps1 -Root <安装目录> -VerifyOnly` 核对启动器、Komorebi、窗口操作工具、快捷键指南、手势桥、YASB 库和 WidgetSlot.qml 的 SHA-256，并检查配置和必要模块。验证不会写入任务或触控板设置，也适用于 `-BuildOnly` 生成的目录。白名单等个性化设置不参与文件哈希校验。恢复自启动不会升级旧程序。旧版目录请用对应版本的脚本恢复，重装新版请用新版 setup.cmd 和新目录。
+- 用 `.\Restore-Startup.ps1 -Root <安装目录> -VerifyOnly` 核对启动器、Komorebi、快捷键脚本、客户端、窗口操作工具、快捷键指南、手势桥、YASB 库和 WidgetSlot.qml 的 SHA-256，并检查配置和必要模块。验证不会写入任务或触控板设置，也适用于 `-BuildOnly` 生成的目录。恢复自启动不会升级旧程序。旧版目录请用对应版本的脚本恢复，重装新版请用新版 setup.cmd 和新目录。
+- 安装记录 `runtime/desktop-core.json` 会标记本版 Scratchpad 轮换协议。管理器或快捷键脚本不匹配时，恢复在修改启动项前停止。Taskbar.qml 和 CosmicIconMotion.qml 缺失或为空也会阻止恢复。两份 QML 有自定义修改时只提示差异，保留修改。个人白名单不参与哈希校验。
 - 安装目录内附同版本的 Restore-Startup.ps1 和 Remove-Startup.ps1。直接在该目录运行时会自动定位这份安装，包括自定义目录。两个脚本依赖相邻的 scripts 文件夹，请一并保留。
 - 已完成安装时，可用 `pwsh -ExecutionPolicy Bypass -File .\Restore-Startup.ps1` 恢复两项登录任务和安装时的触控板映射。从仓库运行时可用 `-Root` 指定自定义安装目录。用 `-NoStart` 将首次启动留到下一次登录。
 - `.\setup.cmd -Root C:\Temp\KomoDesk-other` 可指定安装位置。安装程序要求新目录，以避免覆盖现有设置。登录任务指向安装目录，所以搬移目录后需要重新安装。

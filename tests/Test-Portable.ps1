@@ -2,13 +2,27 @@
 param([Parameter(Mandatory)][string] $Root, [switch] $Built)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../scripts/Startup.ps1"
+. "$PSScriptRoot/../scripts/Native.ps1"
 Assert-DesktopPayload -Root $Root -ProfilesOnly:(!$Built)
+$bindings = Get-Content -Raw -LiteralPath "$Root/runtime/AltResize.ahk"
+if (!$bindings.Contains('$#SC029::PadChord("cycle", "SC029")') -or !$bindings.Contains('"content":"Cycle"')) {
+    throw 'Scratchpad MRU binding missing from the staged script.'
+}
+$bar = Get-Content -Raw -LiteralPath "$Root/profiles/yasb/widgets/Taskbar/Taskbar.qml"
+if (!$bar.Contains('if (inPad && collapsed)') -or $bar.Contains('@@RUNTIME@@')) {
+    throw 'Unexpected staged Scratchpad widget.'
+}
 if ($Built) {
     $manifest = Get-Content -Raw -LiteralPath "$Root/runtime/desktop-core.json" | ConvertFrom-Json -AsHashtable
-    foreach ($name in 'Hotkeys','BarLauncher','Client','HiddenClient') {
+    if ($manifest.Contract -cne 'desktop-scratchpad-v4') { throw 'Old desktop contract' }
+    $motion = Get-DesktopMotionIdentity $Root
+    foreach ($key in $motion.Keys) {
+        if ($manifest.Motion[$key] -ne $motion[$key]) { throw "Unexpected installed motion profile: $key" }
+    }
+    foreach ($name in 'Hotkeys','BarLauncher','Client','HiddenClient','Komorebi','WindowAction') {
         if ($manifest[$name] -notmatch '^[a-f0-9]{64}$') { throw "Missing desktop checksum for $name" }
     }
-    foreach ($file in 'Restore-Startup.ps1','Remove-Startup.ps1','scripts/Startup.ps1','scripts/Touchpad.ps1') {
+    foreach ($file in 'Restore-Startup.ps1','Remove-Startup.ps1','scripts/Startup.ps1','scripts/Touchpad.ps1','scripts/Native.ps1','runtime/AltResize.ahk') {
         if ((Get-FileHash -LiteralPath "$Root/$file").Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot/../$file").Hash) {
             throw "Unexpected bundled recovery script: $file"
         }
@@ -26,9 +40,8 @@ try {
     $helper = Join-Path $Root 'profiles/komorebi/save-komorebi-window-modes.ps1'
     $probe = 'ModeTest' + [guid]::NewGuid().ToString('N') + '.exe'
     foreach ($tiled in $true,$false) {
-        @{ $probe = $tiled } | ConvertTo-Json -Compress |
-            & "$PSHOME/pwsh.exe" -NonInteractive -NoLogo -NoProfile -WindowStyle Hidden -File $helper -ConfigPath $config
-        if ($LASTEXITCODE) { throw 'Mode helper failed' }
+        $decision = @{ $probe = $tiled } | ConvertTo-Json -Compress
+        $null = Invoke-HiddenProgram "$PSHOME/pwsh.exe" @('-NonInteractive','-NoLogo','-NoProfile','-File',$helper,'-ConfigPath',$config) -InputText $decision -TimeoutMs 15000
         $content = Get-Content -Raw -LiteralPath $config
         $roundtrip = ($content | ConvertFrom-Json -AsHashtable).scratchpad_rules
         if ((ConvertTo-Json -InputObject $roundtrip -Depth 20 -Compress) -cne $saved) { throw 'Mode helper changed Scratchpad rules' }
@@ -41,6 +54,7 @@ try {
             $_.Exception.Message.Contains('CosmicMonitor.qml') -and
             $_.Exception.Message.Contains('CosmicFeedback.qml') -and
             $_.Exception.Message.Contains('CosmicIconMotion.qml') -and
+            $_.Exception.Message.Contains('Taskbar/Taskbar.qml') -and
             $_.Exception.Message.Contains('save-komorebi-window-modes.ps1') -and
             $_.Exception.Message.Contains('komorebic-no-console.exe') -and
             $_.Exception.Message.Contains('profiles/yasb/config.yaml')

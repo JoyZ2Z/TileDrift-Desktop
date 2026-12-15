@@ -3,7 +3,8 @@ function Start-HiddenProgram {
         [Parameter(Mandatory)][string] $File,
         [string[]] $Arguments = @(),
         [string] $Directory = (Split-Path $File),
-        [switch] $Capture
+        [switch] $Capture,
+        [switch] $PipeInput
     )
     $info = [Diagnostics.ProcessStartInfo]::new($File)
     $info.UseShellExecute = $false
@@ -11,6 +12,7 @@ function Start-HiddenProgram {
     $info.WorkingDirectory = $Directory
     $info.RedirectStandardOutput = $Capture
     $info.RedirectStandardError = $Capture
+    $info.RedirectStandardInput = $PipeInput
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     [Diagnostics.Process]::Start($info)
 }
@@ -20,14 +22,21 @@ function Invoke-HiddenProgram {
         [Parameter(Mandatory)][string] $File,
         [string[]] $Arguments = @(),
         [int] $TimeoutMs = 5000,
-        [int[]] $SuccessCodes = @(0)
+        [int[]] $SuccessCodes = @(0),
+        [string] $InputText,
+        [string] $Directory = (Split-Path $File)
     )
-    $process = Start-HiddenProgram $File $Arguments -Capture
+    $pipe = $PSBoundParameters.ContainsKey('InputText')
+    $process = Start-HiddenProgram $File $Arguments -Directory $Directory -Capture -PipeInput:$pipe
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
+        if ($pipe) {
+            try { $process.StandardInput.Write($InputText) }
+            finally { $process.StandardInput.Close() }
+        }
         if (!$process.WaitForExit($TimeoutMs)) {
-            $process.Kill()
+            $process.Kill($true)
             throw "$(Split-Path $File -Leaf) timed out."
         }
         if ($process.ExitCode -notin $SuccessCodes) {

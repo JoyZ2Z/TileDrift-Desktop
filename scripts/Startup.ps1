@@ -37,7 +37,8 @@ function Register-PortableStartupTask([string] $Name, $Action) {
 
 function Get-DesktopCoreIdentity([string] $Root) {
     [ordered]@{
-        Contract = 'desktop-drag-v3'
+        # The Win chord and the daemon share a connection until key-up.
+        Contract = 'desktop-scratchpad-v4'
         Hotkeys = (Get-FileHash -LiteralPath "$Root/runtime/AltResize.ahk" -Algorithm SHA256).Hash
         BarLauncher = (Get-FileHash -LiteralPath "$Root/runtime/Start-Yasb.ps1" -Algorithm SHA256).Hash
         Client = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebic.exe" -Algorithm SHA256).Hash
@@ -52,6 +53,20 @@ function Get-DesktopCoreIdentity([string] $Root) {
     }
 }
 
+function Get-DesktopMotionIdentity([string] $Root) {
+    # Hash the rendered profile. Users may edit it, so drift is advisory.
+    [ordered]@{
+        Taskbar = (Get-FileHash -LiteralPath "$Root/profiles/yasb/widgets/Taskbar/Taskbar.qml" -Algorithm SHA256).Hash
+        IconMotion = (Get-FileHash -LiteralPath "$Root/profiles/yasb/shared/CosmicIconMotion.qml" -Algorithm SHA256).Hash
+    }
+}
+
+function Write-DesktopManifest([string] $Root) {
+    $manifest = Get-DesktopCoreIdentity $Root
+    $manifest['Motion'] = Get-DesktopMotionIdentity $Root
+    $manifest | ConvertTo-Json | Set-Content -LiteralPath "$Root/runtime/desktop-core.json" -Encoding utf8
+}
+
 function Assert-DesktopPayload {
     param([string] $Root, [switch] $ProfilesOnly, [switch] $Restoring)
     $required = @(
@@ -63,7 +78,7 @@ function Assert-DesktopPayload {
         'profiles/yasb/layouts/cosmic-top.qml','profiles/yasb/shared/CosmicButton.qml','profiles/yasb/shared/CosmicIconMotion.qml',
         'profiles/yasb/shared/CosmicFeedback.qml','profiles/yasb/shared/monitors/CosmicMonitor.qml',
         'profiles/yasb/shared/CosmicMenu.qml','profiles/yasb/actions/Open-QuickSettings.ps1',
-        'profiles/yasb/widgets/Taskbar/TaskbarPreview.qml'
+        'profiles/yasb/widgets/Taskbar/Taskbar.qml','profiles/yasb/widgets/Taskbar/TaskbarPreview.qml'
     )
     if (!$ProfilesOnly) {
         $required += @('yasb/app/yasb.exe','yasb/app/lib/library.zip','runtime/desktop-core.json',
@@ -82,7 +97,7 @@ function Assert-DesktopPayload {
             }
         }
     }
-    $missing = @($required | Where-Object {
+    $missing = @($required | Sort-Object -Unique | Where-Object {
         $file = Get-Item -LiteralPath (Join-Path $Root $_) -ErrorAction SilentlyContinue
         !$file -or $file.PSIsContainer -or !$file.Length
     })
@@ -104,8 +119,19 @@ function Assert-DesktopPayload {
     if (!$ProfilesOnly) {
         $expected = Get-Content -LiteralPath "$Root/runtime/desktop-core.json" -Raw | ConvertFrom-Json -AsHashtable
         $actual = Get-DesktopCoreIdentity $Root
+        if ($expected.Contract -cne $actual.Contract) {
+            throw 'Incompatible desktop build. Use its bundled Restore-Startup.ps1 or install the matching Scratchpad daemon and hotkeys together in a new directory.'
+        }
         foreach ($key in $actual.Keys) {
             if ($expected[$key] -ne $actual[$key]) { throw "Desktop build mismatch ($key). Restore matching files or reinstall to a new directory." }
+        }
+        $motion = Get-DesktopMotionIdentity $Root
+        if ($expected.Motion -isnot [Collections.IDictionary]) { throw 'Missing motion record in desktop-core.json.' }
+        foreach ($key in $motion.Keys) {
+            if ($expected.Motion[$key] -notmatch '^[a-f0-9]{64}$') { throw "Invalid motion record ($key) in desktop-core.json." }
+            if ($expected.Motion[$key] -ne $motion[$key]) {
+                Write-Warning "The $key profile has changed since installation. Scratchpad feedback may differ. Keeping your edits."
+            }
         }
         $zip = [IO.Compression.ZipFile]::OpenRead("$Root/yasb/app/lib/library.zip")
         try {

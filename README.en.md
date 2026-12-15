@@ -24,7 +24,7 @@ Setup builds this fork of Komorebi, configures YASB and whkd, registers two sign
 
 - **Preview first.** Replace the last command with `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` to prepare the profiles and shortcuts without starting the desktop or registering tasks.
 - **Touchpad.** Continuous three-finger gestures require a Windows Precision Touchpad. If Windows still handles the old gestures, sign out and back in.
-- **Keyboard and mouse.** Install AutoHotkey v2 separately for Left Win, Alt+Z and Alt+drag. The script takes over a tap of Left Win and the Win+1 and Win+2 shortcuts. Use Ctrl+Esc or Right Win for Start.
+- **Keyboard and mouse.** Install AutoHotkey v2 separately for Scratchpad shortcuts, Alt+Z and Alt+drag. The script handles a tap of Left Win, Win+1, Win+2 and Win with the key to the left of 1. Use Ctrl+Esc or Right Win for Start.
 
 Workspace I uses Scrolling. A single column fills the available width. With two or more columns, the default view shows two side by side. The other workspaces start in Vertical Stack. To use BSP or put the main window on the right as in the demo, edit the [layout template](templates/komorebi/komorebi.json) before installation.
 
@@ -39,6 +39,9 @@ Workspace I uses Scrolling. A single column fills the available width. With two 
 | Join the column on the left / split out | Alt+Shift+← / Alt+Shift+G |
 | Resize a column / toggle full width | Left Alt + left-button drag / Alt+F |
 | Minimize and restore the same window | Alt+Z |
+| Hide or recall Scratchpad | Tap Left Win |
+| Add and remember / remove and forget | Win+1 / Win+2 |
+| Switch between the last two members / browse all | Tap Win+<kbd>&#96;</kbd> and release Win / hold Win and tap <kbd>&#96;</kbd> repeatedly (key left of 1) |
 | Minimize only | Alt+M |
 | Toggle floating and remember the preference | Alt+T |
 | Toggle floating for this window only | Alt+Shift+T |
@@ -58,7 +61,11 @@ Drag outward to widen and inward to narrow, whether you grab a border or use Lef
 
 **Workspace floats** stay on their own workspace. **Scratchpad** windows can travel with you. Press **Win+1** to add the focused main window and remember it for future launches. Press **Win+2** to remove it and forget the saved rule. Both actions keep the window visible and focused. A float keeps its size and position. A tile becomes a float and returns to its previous layout slot when possible.
 
-Tap **Left Win** to hide or recall a window. Hold **Win** and press the key below Esc to cycle through windows in the order they joined. Separate configuration rules add WeChat and LX Music on launch. By default, using Alt+Tab to switch from a float to a tile hides Scratchpad windows and minimizes ordinary floats on the workspace you left. Clicking a tile leaves floats on top.
+**Switch by recency.** Suppose you used a music player, then a file manager, then WeChat. Press Win+<kbd>&#96;</kbd> and release Win to return to the file manager. Repeat to return to WeChat. To go straight from WeChat to the player, hold Win, tap <kbd>&#96;</kbd> twice and release Win. The next Win+<kbd>&#96;</kbd> takes you back to WeChat.
+
+Icons stay in the order you added them. Only the newly shown icon bounces. Scratchpad checks that the incoming window is visible before hiding the previous one. It skips unavailable members. Windows handles showing and hiding the windows, so a window may appear without an opening animation.
+
+Separate configuration rules add WeChat and LX Music on launch. By default, using Alt+Tab to switch from a float to a tile hides Scratchpad windows and minimizes ordinary floats on the workspace you left. Clicking a tile leaves floats on top.
 
 ## Customize
 
@@ -78,7 +85,7 @@ The key change above is a preview. Add `-Apply` to write it, then use Alt+O to r
 
 Open PowerShell 7 in the **installation directory**. The bundled scripts use that directory automatically. From a matching repository checkout, pass `-Root <install-directory>` for a custom location.
 
-Use the restore script bundled with your installation. It checks Komorebi, both command-line clients, the launcher, hotkey script, shortcut guide, window helper, touchpad bridge and YASB components against the installation record. Your profiles remain editable.
+Restore checks the desktop components against the installation record. The daemon and hotkey script must match for Scratchpad cycling. If they are mismatched, restore stops before changing sign-in tasks. Edits to the taskbar and icon animation files trigger a warning and are kept. For upgrades, install in a new directory and migrate your personal settings.
 
 To transfer the rules saved with Win+1, back up `%LOCALAPPDATA%\komorebi\scratchpad-apps.json` separately. TCP is off by default. When enabled, it listens only on `127.0.0.1` and closes idle connections after 30 seconds.
 
