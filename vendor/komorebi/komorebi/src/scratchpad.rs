@@ -1,5 +1,5 @@
 //! Manual and rule-based membership. A shown member is one native float;
-//! a parked member is cloaked, detached and never routed to its former desk.
+//! a parked member is hidden, detached and never routed to its former desk.
 use crate::core::ScratchpadAction as Action;
 use crate::core::config_generation::MatchingRule;
 use crate::styles::{ExtendedWindowStyle as Ex, WindowStyle as Style};
@@ -181,12 +181,20 @@ pub(crate) struct RestartMember {
     rank: usize,
 }
 
+#[derive(Debug)]
+struct PadCycle {
+    order: std::collections::VecDeque<isize>,
+    preview: Option<isize>,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Scratchpad {
     // A manual removal wins over delayed Show events, until this HWND dies.
     opted_out: std::collections::HashMap<isize, u32>,
     entries: Vec<Entry>, // insertion order, never shuffled by focus
     recent: Vec<isize>,  // least to most recently used, bounded by membership
+    cycle_serial: u64,
+    cycle: Option<PadCycle>,
 }
 
 impl Scratchpad {
@@ -253,14 +261,70 @@ impl Scratchpad {
         }
     }
     pub(crate) fn focused(&mut self, h: isize) {
-        if self.recent.last() != Some(&h) && self.get(h).is_some_and(|e| !e.hidden) {
+        // Both run_pad and the subsequent WinEvent report the preview as
+        // focused. Only the final selection should change the next round.
+        if self.cycle.as_ref().is_some_and(|c| c.preview == Some(h))
+            || !self.get(h).is_some_and(|e| !e.hidden)
+        {
+            return;
+        }
+        self.cycle = None;
+        if self.recent.last() != Some(&h) {
             self.recent.retain(|&other| other != h);
             self.recent.push(h);
         }
     }
+
+    pub(crate) fn begin_cycle(&mut self, connection: u64) -> bool {
+        if connection <= self.cycle_serial {
+            return connection == self.cycle_serial && self.cycle.is_some();
+        }
+        // A fast second tap may reach this lock before the old EOF.
+        self.finish_cycle(self.cycle_serial);
+        self.cycle_serial = connection;
+        let mut order: std::collections::VecDeque<_> = self.recent.iter().rev().copied().collect();
+        if order.is_empty() {
+            return false;
+        }
+        order.rotate_left(1);
+        self.cycle = Some(PadCycle {
+            order,
+            preview: None,
+        });
+        true
+    }
+
+    fn advance_cycle(&mut self) -> Option<isize> {
+        let cycle = self.cycle.as_mut()?;
+        let next = cycle.order.pop_front()?;
+        cycle.order.push_back(next);
+        Some(next)
+    }
+
+    // A failed restore may advance the cursor, never the selection committed on Win-up.
+    fn confirm_preview(&mut self, h: isize) {
+        if let Some(cycle) = &mut self.cycle {
+            cycle.preview = Some(h);
+        }
+    }
+
+    pub(crate) fn finish_cycle(&mut self, connection: u64) {
+        if self.cycle_serial == connection
+            && let Some(h) = self.cycle.take().and_then(|c| c.preview)
+        {
+            self.focused(h);
+        }
+    }
+
     pub(crate) fn forget(&mut self, h: isize) {
         self.entries.retain(|e| e.hwnd != h);
         self.recent.retain(|&other| other != h);
+        if let Some(cycle) = &mut self.cycle {
+            cycle.order.retain(|&other| other != h);
+            if cycle.preview == Some(h) {
+                cycle.preview = None;
+            }
+        }
     }
     pub(crate) fn for_restart(&self) -> Vec<RestartMember> {
         self.entries
@@ -282,11 +346,11 @@ impl Scratchpad {
     pub(crate) fn restore_on_exit(&mut self) {
         for e in self.entries.drain(..) {
             if e.hidden && e.live() {
-                reveal_parked(e.hwnd);
-                Window::from(e.hwnd).restore_real(false);
+                reveal_member(e.hwnd);
             }
         }
         self.recent.clear();
+        self.cycle = None;
     }
 
     // None = stale/unsupported command, empty list = hide. Visibility,
@@ -322,6 +386,17 @@ impl Scratchpad {
             _ => return None,
         })
     }
+}
+
+// The PARK property recovers a native hide even across a daemon crash.
+// Only the fallback path also owns a shell hide. A freshly shown HWND may
+// not yet have an ApplicationView, so don't ask Shell to uncloak it twice.
+pub(crate) fn reveal_member(h: isize) -> bool {
+    if !reveal_parked(h) {
+        return false;
+    }
+    let shell_hidden = crate::HIDDEN_HWNDS.lock().contains(&h);
+    !shell_hidden || Window::from(h).restore_real(false)
 }
 
 // Remove only this member. Never change focus in a workspace where a
@@ -565,14 +640,26 @@ impl WindowManager {
         // The shell may have activated a member between workspaces. Its
         // membership, not the current workspace's float list, owns the hide.
         let win = Window::from(h);
-        if !win.try_hide(true) {
+        if crate::animation::transition::is_exiting(h) {
             return Ok(());
         }
-        if !exclude_parked(h) {
-            tracing::warn!(
-                h,
-                "could not hide parked HWND from switcher; keeping shell cloak"
-            );
+        let cloak = matches!(
+            *crate::HIDING_BEHAVIOUR.lock(),
+            crate::core::HidingBehaviour::Cloak
+        );
+        if cloak && win.is_cloaked().is_ok_and(|v| !v) && exclude_parked(h) {
+            crate::windows_api::chromium::forget(h);
+            crate::border_manager::hide_border(h);
+        } else {
+            if !win.try_hide(true) {
+                return Ok(());
+            }
+            if !exclude_parked(h) && win.is_visible() {
+                tracing::warn!(
+                    h,
+                    "could not hide parked HWND from switcher; keeping shell hide"
+                );
+            }
         }
         self.detach_pad_float(h);
         self.forget_minimized_window(h);
@@ -672,6 +759,62 @@ impl WindowManager {
         persisted
     }
 
+    fn show_pad_member(&mut self, h: isize) -> color_eyre::Result<bool> {
+        let w = Window::from(h);
+        if !self.scratchpad.parked(h) {
+            return Ok(w.is_visible() && !w.is_miminized() && w.is_cloaked().is_ok_and(|v| !v));
+        }
+        self.detach_pad_float(h);
+        if self
+            .monitors()
+            .iter()
+            .any(|m| m.workspaces().iter().any(|ws| ws.contains_window(h)))
+        {
+            return Ok(false);
+        }
+        let restored = reveal_member(h);
+        if restored && w.is_miminized() {
+            WindowsApi::restore_window(h);
+        }
+        if !self.scratchpad.owns(h) {
+            self.retire_pad(h);
+            return Ok(false);
+        }
+        if !restored || !w.is_visible() || w.is_miminized() || w.is_cloaked().unwrap_or(true) {
+            exclude_parked(h);
+            tracing::warn!(
+                h,
+                "scratchpad restore incomplete; preserving previous window"
+            );
+            return Ok(false);
+        }
+        self.focused_workspace_mut()?
+            .floating_windows_mut()
+            .push_back(w);
+        self.scratchpad.mark(h, false);
+        crate::windows_api::chromium::observe(h);
+        Ok(true)
+    }
+
+    // Bound work to one pass over this round. The previous preview stays
+    // selected until a replacement is actually visible.
+    fn try_preview(
+        &mut self,
+        mut reveal: impl FnMut(&mut Self, isize) -> color_eyre::Result<bool>,
+    ) -> color_eyre::Result<Option<isize>> {
+        let count = self.scratchpad.cycle.as_ref().map_or(0, |c| c.order.len());
+        for _ in 0..count {
+            let Some(h) = self.scratchpad.advance_cycle() else {
+                break;
+            };
+            if reveal(self, h)? {
+                self.scratchpad.confirm_preview(h);
+                return Ok(Some(h));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn run_pad(&mut self, action: Action) -> color_eyre::Result<()> {
         if self.pan_active || self.workspace_pan.is_some() || self.is_paused {
             return Ok(());
@@ -703,12 +846,30 @@ impl WindowManager {
             Action::Remove(h) => return self.release_pad(h),
             _ => {}
         }
-        let Some(wanted) = self.scratchpad.desired(action) else {
-            return Ok(());
+        // Reveal before parking anything, including on direct icon selections.
+        let wanted = if matches!(action, Action::Cycle) {
+            let Some(h) = self.try_preview(Self::show_pad_member)? else {
+                return Ok(());
+            };
+            vec![h]
+        } else {
+            let Some(wanted) = self.scratchpad.desired(action) else {
+                return Ok(());
+            };
+            if wanted.is_empty() {
+                return self.park_scratchpad(true);
+            }
+            let mut ready = Vec::with_capacity(wanted.len());
+            for h in wanted {
+                if self.show_pad_member(h)? {
+                    ready.push(h);
+                }
+            }
+            if ready.is_empty() {
+                return Ok(());
+            }
+            ready
         };
-        if wanted.is_empty() {
-            return self.park_scratchpad(true);
-        }
         let focus = self
             .scratchpad
             .recent
@@ -725,38 +886,6 @@ impl WindowManager {
                 }
             }
         }
-        for h in wanted {
-            if !self.scratchpad.parked(h) {
-                continue;
-            }
-            let w = Window::from(h);
-            self.detach_pad_float(h);
-            if self
-                .monitors()
-                .iter()
-                .any(|m| m.workspaces().iter().any(|ws| ws.contains_window(h)))
-            {
-                continue;
-            }
-            if !reveal_parked(h) {
-                continue;
-            }
-            if !w.restore_real(false) {
-                exclude_parked(h);
-                continue;
-            }
-            if w.is_miminized() {
-                WindowsApi::restore_window(h);
-            }
-            if !w.is_visible() {
-                self.retire_pad(h);
-                continue;
-            }
-            let ws = self.focused_workspace_mut()?;
-            ws.floating_windows_mut().push_back(w);
-            self.scratchpad.mark(h, false);
-            crate::windows_api::chromium::observe(h);
-        }
         let ws = self.focused_workspace_mut()?;
         if let Some(idx) = ws.floating_windows().iter().position(|w| w.hwnd == focus) {
             ws.floating_windows.focus(idx);
@@ -772,6 +901,143 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview(pad: &mut Scratchpad, owner: u64) -> isize {
+        assert!(pad.begin_cycle(owner));
+        let h = pad.advance_cycle().unwrap();
+        pad.confirm_preview(h);
+        for other in pad.handles() {
+            pad.mark(other, other != h);
+        }
+        pad.focused(h);
+        pad.focused(h); // native focus notification after the command
+        h
+    }
+
+    #[test]
+    fn cycle_taps_alternate_recent_windows_without_moving_icons() {
+        let mut pad = Scratchpad::default();
+        for h in 1..=10 {
+            pad.register(h, 1, false);
+        }
+        pad.focused(8);
+        pad.focused(3);
+        let order = pad.handles();
+        for id in 1..=20 {
+            let expected = if id % 2 == 1 { 8 } else { 3 };
+            assert_eq!(preview(&mut pad, id), expected);
+            pad.finish_cycle(id);
+            assert_eq!(pad.recent.last(), Some(&expected));
+            assert_eq!(pad.handles(), order);
+        }
+    }
+
+    #[test]
+    fn cycle_hold_visits_all_and_only_commits_the_release() {
+        let mut pad = Scratchpad::default();
+        for h in [1, 2, 3] {
+            pad.register(h, 1, false);
+        }
+        pad.focused(1);
+        let before = pad.recent.clone();
+        for h in [3, 2, 1, 3, 2] {
+            assert_eq!(preview(&mut pad, 5), h);
+            assert_eq!(pad.recent, before);
+        }
+        pad.finish_cycle(5);
+        assert_eq!(pad.recent, vec![3, 1, 2]);
+        assert_eq!(pad.desired(Action::Recent), Some(vec![]));
+        pad.mark(2, true);
+        assert_eq!(pad.desired(Action::Recent), Some(vec![2]));
+        assert_eq!(preview(&mut pad, 6), 1);
+    }
+
+    #[test]
+    fn cycle_failed_restore_never_replaces_the_last_visible_preview() {
+        let socket = std::path::PathBuf::from(format!("pad-{}.sock", uuid::Uuid::new_v4()));
+        let (_, rx) = crossbeam_channel::bounded(1);
+        let mut wm = WindowManager::new(rx, Some(socket.clone())).unwrap();
+        for h in 1..=3 {
+            wm.scratchpad.register(h, 1, false);
+            wm.scratchpad.mark(h, h != 3);
+        }
+        assert!(wm.scratchpad.begin_cycle(1));
+        let mut attempts = vec![];
+        let ready = wm
+            .try_preview(|wm, h| {
+                assert!(!wm.scratchpad.parked(3));
+                attempts.push(h);
+                if h == 2 {
+                    return Ok(false);
+                }
+                wm.scratchpad.mark(h, false);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(attempts, vec![2, 1]);
+        assert_eq!(ready, Some(1));
+        wm.scratchpad.mark(3, true);
+        wm.scratchpad.focused(1);
+        attempts.clear();
+        let failed = wm
+            .try_preview(|wm, h| {
+                attempts.push(h);
+                if h == 3 {
+                    wm.scratchpad.forget(h);
+                }
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(failed, None);
+        assert_eq!(attempts, vec![3, 2, 1]);
+        wm.scratchpad.finish_cycle(1);
+        assert!(!wm.scratchpad.parked(1));
+        assert_eq!(wm.scratchpad.recent, vec![2, 1]);
+        drop(wm);
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn cycle_disconnect_and_late_eof_cannot_reorder_a_newer_round() {
+        let mut pad = Scratchpad::default();
+        for h in 1..=3 {
+            pad.register(h, 1, false);
+        }
+        assert_eq!(preview(&mut pad, 7), 2);
+        assert_eq!(preview(&mut pad, 8), 3);
+        pad.finish_cycle(7);
+        assert!(!pad.begin_cycle(7));
+        assert_eq!(preview(&mut pad, 8), 1);
+        pad.finish_cycle(8);
+        assert_eq!(pad.recent, vec![3, 2, 1]);
+        assert!(!pad.begin_cycle(8));
+        assert!(pad.cycle.is_none());
+    }
+
+    #[test]
+    fn cycle_skips_closed_and_reused_handles_and_respects_external_focus() {
+        let mut pad = Scratchpad::default();
+        assert!(!pad.begin_cycle(1));
+        pad.register(1, 1, false);
+        pad.mark(1, true);
+        assert_eq!(preview(&mut pad, 2), 1);
+        pad.finish_cycle(2);
+        for h in 2..=4 {
+            pad.register(h, 1, false);
+        }
+        assert_eq!(preview(&mut pad, 3), 3);
+        pad.forget(2);
+        pad.register(2, 9, false);
+        assert_eq!(preview(&mut pad, 3), 1);
+        pad.forget(1);
+        assert_eq!(preview(&mut pad, 3), 4);
+        pad.mark(3, false);
+        pad.focused(3);
+        pad.finish_cycle(3);
+        assert_eq!(pad.recent.last(), Some(&3));
+        assert_eq!(pad.handles(), vec![3, 4, 2]);
+    }
+
     #[test]
     fn staging_preserves_existing_files_and_rejects_oversized_rules() {
         let dir = std::env::temp_dir().join(format!("pad-{}", uuid::Uuid::new_v4()));

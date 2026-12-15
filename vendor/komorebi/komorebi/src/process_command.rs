@@ -2478,7 +2478,14 @@ pub fn read_commands_uds(
     connection: u64,
 ) -> eyre::Result<()> {
     let mut owns_gesture = false;
-    let result = read_commands_uds_stream(wm, stream, connection, &mut owns_gesture);
+    let mut owns_cycle = false;
+    let result =
+        read_commands_uds_stream(wm, stream, connection, &mut owns_gesture, &mut owns_cycle);
+    if owns_cycle {
+        // Win-up closes the short-lived stream. Also run on timeout, malformed
+        // input or hotkey process exit. No extra process or key polling.
+        wm.lock().scratchpad.finish_cycle(connection);
+    }
     if owns_gesture {
         let mut manager = wm.lock();
         if owns_pan(owns_gesture, manager.pan_stream_connection, connection) {
@@ -2500,11 +2507,20 @@ pub fn read_commands_uds(
     result
 }
 
+// On Windows changing SO_RCVTIMEO on the writer after try_clone() does
+// not change the reader's one-second timeout. Only extend a held chord.
+fn arm_cycle_reader(reader: &BufReader<UnixStream>) -> std::io::Result<()> {
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(30)))
+}
+
 fn read_commands_uds_stream(
     wm: &Arc<Mutex<WindowManager>>,
     mut stream: UnixStream,
     connection: u64,
     owns_gesture: &mut bool,
+    owns_cycle: &mut bool,
 ) -> eyre::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     // TODO(raggi): while this processes more than one command, if there are
@@ -2514,6 +2530,16 @@ fn read_commands_uds_stream(
     let mut line = String::new();
     while read_local_command(&mut reader, &mut line)? {
         let mut message = SocketMessage::from_str(&line)?;
+        let cycling = matches!(
+            message,
+            SocketMessage::ToggleScratchpad(crate::core::ScratchpadAction::Cycle)
+        );
+        if (*owns_cycle && !cycling) || (*owns_gesture && cycling) {
+            break;
+        }
+        if cycling && !*owns_cycle {
+            arm_cycle_reader(&reader)?;
+        }
 
         if let SocketMessage::DragColumn(hwnd, side) = message
             && !*owns_gesture
@@ -2562,6 +2588,17 @@ fn read_commands_uds_stream(
                     };
                 }
 
+                if cycling {
+                    if wm.pan_active
+                        || wm.workspace_pan.is_some()
+                        || wm.switcher_active
+                        || !wm.scratchpad.begin_cycle(connection)
+                    {
+                        break;
+                    }
+                    *owns_cycle = true;
+                }
+
                 if let SocketMessage::PanGesture(gesture) = &message {
                     if matches!(gesture, crate::core::PanGesture::Begin) {
                         if connection < wm.pan_stream_connection {
@@ -2605,6 +2642,7 @@ fn tcp_command_allowed(message: &SocketMessage) -> bool {
     !matches!(
         message,
         SocketMessage::PanGesture(_)
+            | SocketMessage::ToggleScratchpad(crate::core::ScratchpadAction::Cycle)
             | SocketMessage::DragColumn(..)
             | SocketMessage::ResizeDragEdge(..)
     )
@@ -2701,6 +2739,9 @@ mod tests {
         use super::tcp_command_allowed;
         use crate::core::PanGesture;
         assert!(tcp_command_allowed(&SocketMessage::State));
+        let cycle =
+            SocketMessage::from_str(r#"{"type":"ToggleScratchpad","content":"Cycle"}"#).unwrap();
+        assert!(!tcp_command_allowed(&cycle));
         assert!(!tcp_command_allowed(&SocketMessage::PanGesture(
             PanGesture::Begin
         )));
@@ -2709,6 +2750,27 @@ mod tests {
         )));
         assert!(!tcp_command_allowed(&SocketMessage::DragColumn(1, 2)));
         assert!(!tcp_command_allowed(&SocketMessage::ResizeDragEdge(1, 2)));
+    }
+
+    #[test]
+    fn held_scratchpad_chord_extends_the_read_handle_and_closes_on_release() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut reader = BufReader::new(server.try_clone().unwrap());
+        super::arm_cycle_reader(&reader).unwrap();
+        assert_eq!(
+            reader.get_ref().read_timeout().unwrap(),
+            Some(Duration::from_secs(30))
+        );
+        let step = r#"{"type":"ToggleScratchpad","content":"Cycle"}"#;
+        writeln!(client, "{step}").unwrap();
+        drop(client);
+        let mut line = String::new();
+        assert!(super::read_local_command(&mut reader, &mut line).unwrap());
+        assert_eq!(line.trim_end(), step);
+        assert!(!super::read_local_command(&mut reader, &mut line).unwrap());
     }
 
     #[test]

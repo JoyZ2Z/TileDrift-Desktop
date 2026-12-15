@@ -62,6 +62,8 @@ pub mod pathext;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum ScratchpadAction {
     Add(isize), Remove(isize), Recent, All, Previous, Next, Pick(isize), Activate(isize),
+    /// One step on a local connection held until the Win key is released.
+    Cycle,
 }
 
 // serde_as must be before derive

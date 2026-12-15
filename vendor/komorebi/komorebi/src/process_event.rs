@@ -545,8 +545,7 @@ impl WindowManager {
                 | WindowManagerEvent::Unmanage(..)
                 | WindowManagerEvent::Hide(..) => {
                     if self.scratchpad.owns(hwnd) {
-                        crate::windows_api::float_layer::reveal_parked(hwnd);
-                        event.window().restore_real(false);
+                        crate::scratchpad::reveal_member(hwnd);
                     }
                     self.retire_pad(hwnd);
                 }

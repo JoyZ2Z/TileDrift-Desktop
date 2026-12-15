@@ -85,28 +85,48 @@ ColumnRequest(id, side) {
     return '{"type":"DragColumn","content":[' id ',' side ']}'
 }
 
-DeskRequest(request, drag := false) {
+DeskConnect(timeout) {
     path := EnvGet("LOCALAPPDATA") "\komorebi\komorebi.sock"
     if StrPut(path, "UTF-8") > 108
-        return ""
+        return -1
     static winsock := Buffer(512, 0)
     static ready := DllCall("Ws2_32\WSAStartup", "ushort", 0x202, "ptr", winsock) = 0
     if !ready
-        return ""
+        return -1
     s := DllCall("Ws2_32\socket", "int",1, "int",1, "int",0, "ptr")
     if s = -1
-        return ""
+        return -1
+    connected := false
     try {
         addr := Buffer(110, 0)
         NumPut("ushort",1,addr)
         StrPut(path, addr.Ptr + 2, 108, "UTF-8")
         if DllCall("Ws2_32\connect", "ptr",s, "ptr",addr, "int",110)
-            return ""
-        if DllCall("Ws2_32\setsockopt", "ptr",s, "int",0xffff, "int",0x1006, "int*",drag ? 300 : 45, "int",4)
-            return ""
+            return -1
+        for option in [0x1006, 0x1005] {
+            if DllCall("Ws2_32\setsockopt", "ptr",s, "int",0xffff, "int",option, "int*",timeout, "int",4)
+                return -1
+        }
+        connected := true
+        return s
+    } finally {
+        if !connected
+            DllCall("Ws2_32\closesocket", "ptr",s)
+    }
+}
+
+DeskSend(s, request, data) {
+    n := StrPut(request chr(10), data, "UTF-8") - 1
+    return DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") = n
+}
+
+DeskRequest(request, drag := false) {
+    s := DeskConnect(drag ? 300 : 45)
+    if s = -1
+        return ""
+    try {
         data := Buffer(128, 0)
-        n := StrPut(request chr(10), data, "UTF-8")-1
-        if DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") != n
+        if !DeskSend(s, request, data)
             return ""
         if drag {
             reply := ColumnReply(s, data)
@@ -348,14 +368,18 @@ class LeftWinTap {
     if GetKeyState("Alt","P") || GetKeyState("Control","P") || GetKeyState("Shift","P") || GetKeyState("RWin","P")
         LeftWinTap.cancel()
 }
-#HotIf LeftWinTap.guard
+#HotIf LeftWinTap.guard || PadCycle.active()
 ~*LWin Up:: {
     Critical
+    cycled := PadCycle.finish()
     alone := LeftWinTap.finish()
     Critical "Off"
-    if alone
+    if alone && !cycled
         PadDispatch("recent")
 }
+#HotIf PadCycle.active()
+~*RWin Up::PadCycle.finish()
+#HotIf LeftWinTap.guard
 ~*LButton::LeftWinTap.cancel()
 ~*RButton::LeftWinTap.cancel()
 ~*MButton::LeftWinTap.cancel()
@@ -378,16 +402,48 @@ PadDispatch(action) {
     try Run('"' cli '" scratchpad ' action,, "Hide")
 }
 
+; One connection per physical Win hold. All steps reach the manager in
+; order. Closing it commits the selection even if this script exits.
+class PadCycle {
+    static socket := -1
+    static active() => this.socket != -1
+    static step() {
+        if !this.active()
+            this.socket := DeskConnect(45)
+        if this.active() && !DeskSend(this.socket, '{"type":"ToggleScratchpad","content":"Cycle"}', Buffer(128,0))
+            this.finish()
+    }
+    static finish() {
+        if !this.active()
+            return false
+        s := this.socket
+        this.socket := -1
+        DllCall("Ws2_32\shutdown", "ptr",s, "int",1)
+        DllCall("Ws2_32\closesocket", "ptr",s)
+        return true
+    }
+}
+
 ; Consume the chord before dispatch so releasing Win cannot toggle it again.
 ; KeyWait rejects auto-repeat but allows repeated taps while holding Win.
 PadChord(action, key) {
+    Critical
     LeftWinTap.cancel()
-    PadDispatch(action)
+    if action = "cycle" {
+        PadCycle.step()
+        if !GetKeyState("LWin","P") && !GetKeyState("RWin","P")
+            PadCycle.finish()
+    } else {
+        PadCycle.finish()
+        Critical "Off"
+        PadDispatch(action)
+    }
+    Critical "Off"
     KeyWait key
 }
 
 #HotIf DesktopReady()
-$#SC029::PadChord("next", "SC029")
+$#SC029::PadChord("cycle", "SC029")
 $#1::PadChord("add", "1")
 $#2::PadChord("remove", "2")
 #HotIf
