@@ -48,11 +48,17 @@ Workspace I uses Scrolling. A single column fills the available width. With two 
 | Send a window to the nearest empty workspace | Alt+Shift+N |
 | Toggle the large-print whkd shortcut guide | Alt+I or [whkdrc](templates/komorebi/whkdrc) |
 
+**Resizing in Scrolling.** Hold Left Alt and drag horizontally with the left mouse button from the left or right third of a window. The pointer moves freely. The border turns green while the window snaps to one third, half, two thirds or full workspace width. Keep dragging to ease out of the snap. Releasing or cancelling restores the original border color. Starting on a stop allows immediate fine control. Full width keeps the top bar and gaps. Dragging a border without Alt skips snapping.
+
+At the start of each drag, Komorebi checks the minimum widths of the windows sharing the column and skips stops that are too narrow. An app that needs more than a third of the screen can still snap to half width or wider.
+
+Drag outward to widen and inward to narrow, whether you grab a border or use Left Alt. If you grab the side flush with the screen, that edge stays fixed and the opposite edge moves. For example, dragging left from the right edge narrows the window. When narrowing a middle column would expose empty space, the viewport shifts to keep the strip aligned without resizing its neighbors. If the whole strip is narrower than the workspace, the remaining space stays on the opposite side.
+
 **The top bar** groups tiles, workspace floats and Scratchpad windows from left to right. Click a dimmed icon to restore a minimized window. Alt+Tab brings an offscreen column into view or switches to the selected window's workspace.
 
-**Workspace floats** stay on their own workspace. **Scratchpad** windows can travel with you. Press **Win+1** to add the focused window or **Win+2** to remove it. Both actions keep the window visible and focused. A float keeps its size and position. A tile becomes a float and returns to its previous layout slot when possible.
+**Workspace floats** stay on their own workspace. **Scratchpad** windows can travel with you. Press **Win+1** to add the focused main window and remember it for future launches. Press **Win+2** to remove it and forget the saved rule. Both actions keep the window visible and focused. A float keeps its size and position. A tile becomes a float and returns to its previous layout slot when possible.
 
-Tap **Left Win** to hide or recall a window. Hold **Win** and press the key below Esc to cycle through members. WeChat and LX Music join automatically when launched. By default, using Alt+Tab to switch from a float to a tile hides Scratchpad windows and minimizes ordinary floats on the workspace you left. Clicking a tile leaves floats on top.
+Tap **Left Win** to hide or recall a window. Hold **Win** and press the key below Esc to cycle through windows in the order they joined. Separate configuration rules add WeChat and LX Music on launch. By default, using Alt+Tab to switch from a float to a tile hides Scratchpad windows and minimizes ordinary floats on the workspace you left. Clicking a tile leaves floats on top.
 
 ## Customize
 
@@ -72,7 +78,9 @@ The key change above is a preview. Add `-Apply` to write it, then use Alt+O to r
 
 Open PowerShell 7 in the **installation directory**. The bundled scripts use that directory automatically. From a matching repository checkout, pass `-Root <install-directory>` for a custom location.
 
-Before changing startup settings, the restore script checks Komorebi, the launcher, shortcut guide, window helper, touchpad bridge and YASB components against the installation record. Your profiles remain editable.
+Use the restore script bundled with your installation. It checks Komorebi, both command-line clients, the launcher, hotkey script, shortcut guide, window helper, touchpad bridge and YASB components against the installation record. Your profiles remain editable.
+
+To transfer the rules saved with Win+1, back up `%LOCALAPPDATA%\komorebi\scratchpad-apps.json` separately. TCP is off by default. When enabled, it listens only on `127.0.0.1` and closes idle connections after 30 seconds.
 
 | Task | Command |
 | --- | --- |

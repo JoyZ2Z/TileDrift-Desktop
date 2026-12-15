@@ -37,7 +37,11 @@ function Register-PortableStartupTask([string] $Name, $Action) {
 
 function Get-DesktopCoreIdentity([string] $Root) {
     [ordered]@{
-        Contract = 'scratchpad-visible-v2'
+        Contract = 'desktop-drag-v3'
+        Hotkeys = (Get-FileHash -LiteralPath "$Root/runtime/AltResize.ahk" -Algorithm SHA256).Hash
+        BarLauncher = (Get-FileHash -LiteralPath "$Root/runtime/Start-Yasb.ps1" -Algorithm SHA256).Hash
+        Client = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebic.exe" -Algorithm SHA256).Hash
+        HiddenClient = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebic-no-console.exe" -Algorithm SHA256).Hash
         Launcher = (Get-FileHash -LiteralPath "$Root/runtime/bin/KomorebiStartup.exe" -Algorithm SHA256).Hash
         Shortcuts = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebi-shortcuts.exe" -Algorithm SHA256).Hash
         WindowAction = (Get-FileHash -LiteralPath "$Root/runtime/bin/komorebi-window-action.exe" -Algorithm SHA256).Hash
@@ -86,7 +90,7 @@ function Assert-DesktopPayload {
     $config = Get-Content -LiteralPath "$Root/profiles/komorebi/komorebi.json" -Raw | ConvertFrom-Json -AsHashtable
     $schema = Get-Content -LiteralPath "$Root/profiles/komorebi/schema.json" -Raw | ConvertFrom-Json -AsHashtable
     if (!$schema.properties.scratchpad_rules -or $config.scratchpad_rules -isnot [array]) {
-        throw 'Expected the desktop schema and a scratchpad_rules array. Use [] to disable automatic membership.'
+        throw 'Expected the desktop schema and a scratchpad_rules array. Use [] for no configured rules. Win+1 rules are stored separately.'
     }
     if ($config.Contains('hide_floats_on_alt_tab') -and $config.hide_floats_on_alt_tab -isnot [bool]) {
         throw 'hide_floats_on_alt_tab must be true or false'

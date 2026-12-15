@@ -4,6 +4,10 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../scripts/Startup.ps1"
 Assert-DesktopPayload -Root $Root -ProfilesOnly:(!$Built)
 if ($Built) {
+    $manifest = Get-Content -Raw -LiteralPath "$Root/runtime/desktop-core.json" | ConvertFrom-Json -AsHashtable
+    foreach ($name in 'Hotkeys','BarLauncher','Client','HiddenClient') {
+        if ($manifest[$name] -notmatch '^[a-f0-9]{64}$') { throw "Missing desktop checksum for $name" }
+    }
     foreach ($file in 'Restore-Startup.ps1','Remove-Startup.ps1','scripts/Startup.ps1','scripts/Touchpad.ps1') {
         if ((Get-FileHash -LiteralPath "$Root/$file").Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot/../$file").Hash) {
             throw "Unexpected bundled recovery script: $file"
