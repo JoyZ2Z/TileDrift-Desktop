@@ -1,4 +1,6 @@
-# Komorebi + YASB · Windows 11 滚动桌面
+﻿# TileDrift Desktop · Windows 11 手势平铺桌面
+
+基于定制版 [Komorebi](https://github.com/LGUG2Z/komorebi) 和 [YASB](https://github.com/amnweb/yasb) 的独立社区项目。三指左右浏览窗口，上下切换工作区，轻按左 Win 召回 Scratchpad。
 
 **简体中文** · [English](README.en.md)
 
@@ -14,17 +16,21 @@
 
 ## 快速安装
 
+[安装向导与免 Git 下载](docs/install.md) · [交给 Agent 安装](docs/install.md#agent-runbook)
+
 准备一台 **Windows 11 x64** 电脑和 Git。在普通用户的终端中执行以下命令。首次安装需要联网，构建工具可能请求管理员授权。
 
 ```powershell
-git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git
-cd komorebi-yasb-desktop
-.\setup.cmd
+git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git tiledrift-desktop
+cd tiledrift-desktop
+.\setup.cmd -Check
 ```
+
+预检通过后运行 `.\setup.cmd` 完成安装。如果看到 BLOCKED，请先处理提示的冲突。
 
 默认安装到 `%LOCALAPPDATA%\KomoDesk` 下的新目录。安装程序会构建本仓库的 Komorebi、配置 YASB 和 whkd，注册两个登录任务，并更新当前用户的触控板手势映射。
 
-- **只预览配置**时在克隆后用 `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` 代替最后一行。此模式只准备配置和快捷方式，不启动桌面或注册任务。
+- **只预览配置**时在克隆后用 `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` 。此模式只准备配置和快捷方式，不启动桌面或注册任务。
 - **使用触控板**时，三指跟手滑动需要 Windows Precision Touchpad。如果仍触发系统手势，注销后重新登录。
 - **Scratchpad 快捷键、Alt+Z 和 Alt 拖动**需要另装 AutoHotkey v2。启用后，短按左 Win、Win+1、Win+2 和 Win+· 由 Scratchpad 接管。用 Ctrl+Esc 或右 Win 打开开始菜单。
 

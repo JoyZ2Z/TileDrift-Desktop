@@ -1,4 +1,6 @@
-# Komorebi + YASB · A scrolling desktop for Windows 11
+﻿# TileDrift Desktop · Gesture-driven tiling for Windows 11
+
+An independent project built on a customized [Komorebi](https://github.com/LGUG2Z/komorebi) and [YASB](https://github.com/amnweb/yasb). Swipe across windows, switch workspaces vertically and tap Left Win to summon your scratchpad.
 
 [简体中文](README.md) · **English**
 
@@ -12,17 +14,21 @@ Keep your terminal, editor and browser side by side on a horizontal strip. Swipe
 
 ## Install
 
+[Setup guide and ZIP download](docs/install.md#windows-installation) · [Agent runbook](docs/install.md#agent-runbook)
+
 You need **Windows 11 x64**, Git and an internet connection for the first build. Run these commands from a regular user terminal. The build tools may prompt for administrator approval.
 
 ```powershell
-git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git
-cd komorebi-yasb-desktop
-.\setup.cmd
+git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git tiledrift-desktop
+cd tiledrift-desktop
+.\setup.cmd -Check
 ```
+
+If preflight passes, run `.\setup.cmd` to install. Resolve any BLOCKED messages first.
 
 Setup builds this fork of Komorebi, configures YASB and whkd, registers two sign-in tasks and updates the current user's touchpad gestures. It needs a new directory and defaults to `%LOCALAPPDATA%\KomoDesk`.
 
-- **Preview first.** Replace the last command with `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` to prepare the profiles and shortcuts without starting the desktop or registering tasks.
+- **Preview first.** Run `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` to prepare the profiles and shortcuts without starting the desktop or registering tasks.
 - **Touchpad.** Continuous three-finger gestures require a Windows Precision Touchpad. If Windows still handles the old gestures, sign out and back in.
 - **Keyboard and mouse.** Install AutoHotkey v2 separately for Scratchpad shortcuts, Alt+Z and Alt+drag. The script handles a tap of Left Win, Win+1, Win+2 and Win with the key to the left of 1. Use Ctrl+Esc or Right Win for Start.
 

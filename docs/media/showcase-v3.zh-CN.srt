@@ -1,6 +1,6 @@
 ﻿1
 00:00:00,000 --> 00:00:01,483
-Komorebi + YASB   ·   Windows 11 窗口管理
+TileDrift Desktop   ·   Windows 11 窗口管理
 
 2
 00:00:01,500 --> 00:00:02,983
@@ -148,4 +148,4 @@ Komorebi + YASB   ·   Windows 11 窗口管理
 
 38
 00:00:57,000 --> 00:00:59,983
-Komorebi + YASB   ·   github.com/JoyZ2Z/komorebi-yasb-desktop
+TileDrift Desktop   ·   github.com/JoyZ2Z/komorebi-yasb-desktop

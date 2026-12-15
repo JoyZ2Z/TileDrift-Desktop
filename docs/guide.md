@@ -1,4 +1,6 @@
-# Komorebi + YASB 使用指南
+﻿# TileDrift Desktop 使用指南
+
+[安装向导与 Agent 操作说明](install.md)
 
 [返回演示和快速安装](../README.md) · [常用操作](../README.md#常用操作) · [自定义设置](#自定义设置) · [检查与恢复](#检查与恢复)
 
@@ -7,10 +9,12 @@
 在 Windows 11 x64 上安装 Git，克隆仓库后从普通桌面账户运行安装程序。
 
 ```powershell
-git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git
-cd komorebi-yasb-desktop
-.\setup.cmd
+git clone https://github.com/JoyZ2Z/komorebi-yasb-desktop.git tiledrift-desktop
+cd tiledrift-desktop
+.\setup.cmd -Check
 ```
+
+预检通过后运行 `.\setup.cmd` 完成安装。如果看到 BLOCKED，请先处理提示的冲突。
 
 安装位置默认为 `%LOCALAPPDATA%\KomoDesk`。首次运行需要联网，并可能出现 Visual Studio Build Tools 的 UAC 提示。安装脚本用 Rust 1.96.0 构建 Komorebi、客户端和辅助程序（含 Alt+I 快捷键指南），从官方发行包取得 whkd 0.2.10，再用 Python 3.15 构建固定的 YASB 3.0.0 Dev。下载和构建缓存放在同级的 `KomoDesk-build-cache`，便于重试。`Komorebi DWM` 登录任务直接调用 `KomorebiStartup.exe`。它在桌面就绪后静默启动 Komorebi、whkd 和触控板桥，正常冷启动由 C# 直接拉起，PowerShell 7 用于恢复、重载快捷键及合并写入模式偏好。`YASB Reborn` 独立启动并连接 Komorebi。
 
