@@ -82,6 +82,55 @@ Item {
         assert "zoomFor(" in text, name
     for name in ("Taskbar", "PinnedApps"):
         assert "CosmicIconMotion {" in widget(name), name
+    # Run the real delegate handlers and transform, including a switch
+    # before the previous icon's 298 ms lift has finished.
+    task = widget("Taskbar")
+    handler = task[task.index("onCollapsedChanged:"):task.index("property real minimizePhase:")]
+    click = task[task.index("function click()"):task.index("// Moves animate once")]
+    component.setData(("""
+import QtQuick
+import "shared"
+Item {
+    id: taskbar
+    property bool inPad: true
+    property bool collapsed: false
+    property bool placedOnce: true
+    property bool leaving: false
+    property string workspaceKey: "0:0"
+    property string renderedWorkspace: "0:0"
+    property var windows: [{hwnd: 5}]
+    property bool active: true
+    property bool running: true
+    property var arrive: ({running: false})
+    property var aperture: ({panning: false})
+    property int requests: 0
+    function summon(h) { requests++ }
+    readonly property bool moving: iconMotion.sequence.running
+    readonly property real offset: iconMotion.y
+    transform: CosmicIconMotion { id: iconMotion; enabled: true }
+    """ + handler + click + """
+}
+""").encode(), QUrl.fromLocalFile(str(profile / "pad-motion-test.qml")))
+    assert component.isReady(), component.errorString()
+    old, new = component.create(), component.create()
+    assert old and new
+    new.setProperty("collapsed", True)
+    new.click()
+    assert new.property("requests") == 1 and not new.property("moving")
+    for _ in range(6):
+        old.setProperty("collapsed", True)
+        new.setProperty("collapsed", False)
+        QTest.qWait(55)
+        assert not old.property("moving") and old.property("offset") == 0
+        assert new.property("moving") and new.property("offset") < 0
+        old, new = new, old
+    QTest.qWait(330)
+    old.click()
+    assert not old.property("moving")
+    old.setProperty("inPad", False)
+    old.setProperty("collapsed", True)
+    assert old.property("moving")
+    print("PASS incoming-only Scratchpad motion, quick reversals and regular minimize")
     print("PASS Cosmic controls, travel bounds, re-press, interruption and app icon roles")
 
 

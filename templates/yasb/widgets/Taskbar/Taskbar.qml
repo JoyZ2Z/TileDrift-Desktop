@@ -1579,6 +1579,12 @@ Item {
                 readonly property bool parked: taskbar.padByHwnd.get(windows[0]?.hwnd)?.hidden === true
                 readonly property bool collapsed: inPad ? parked : (taskbar.minimizedByKey.get(key) ?? minimized)
                 onCollapsedChanged: {
+                    // Only the incoming Scratchpad icon moves. Stop any lift
+                    // still in flight when a fast cycle parks this member.
+                    if (inPad && collapsed) {
+                        iconMotion.cancel()
+                        return
+                    }
                     if (placedOnce && !leaving && !arrive.running && !aperture.panning
                         && taskbar.workspaceKey === taskbar.renderedWorkspace)
                         iconMotion.confirm(collapsed)
@@ -1615,11 +1621,12 @@ Item {
 
                 // Activates the window, cycles through a group's windows in turn, or starts a pinned app
                 function click() {
-                    iconMotion.play(inPad || active || collapsed ? Number(!collapsed) : -1)
-                    if (taskbar.padByHwnd.has(windows[0]?.hwnd)) {
+                    if (inPad) {
+                        // Let actual visibility confirm the summon, just as for Win+`.
                         taskbar.summon(windows[0].hwnd)
                         return
                     }
+                    iconMotion.play(active || collapsed ? Number(!collapsed) : -1)
                     if (!running) {
                         apps.launch(app.id)
                         return
