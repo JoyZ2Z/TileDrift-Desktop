@@ -213,6 +213,22 @@ pub fn listen_for_commands_tcp(wm: Arc<Mutex<WindowManager>>, port: usize) {
 }
 
 impl WindowManager {
+    // A released swipe or numbered shortcut already has a destination. A
+    // physical Scratchpad command belongs there, even during its last frames.
+    fn prepare_pad_shortcut(&mut self) -> eyre::Result<bool> {
+        if self.is_paused || self.pan_active {
+            return Ok(false);
+        }
+        if self.switcher_active {
+            if WindowsApi::alt_is_down() {
+                return Ok(false);
+            }
+            self.switcher_active = false;
+        }
+        self.finish_workspace_pan_before_input()?;
+        Ok(true)
+    }
+
     // TODO(raggi): wrap reply in a newtype that can decorate a human friendly
     // name for the peer, such as getting the pid of the komorebic process for
     // the UDS or the IP:port for TCP.
@@ -239,16 +255,14 @@ impl WindowManager {
             return self.pan_gesture(gesture);
         }
 
-        // Explorer can end a switch without a matching SWITCHEND. Do not
-        // let that stale flag block the user's explicit Win tap indefinitely.
-        if self.switcher_active
-            && matches!(
-                message,
-                SocketMessage::ToggleScratchpad(crate::core::ScratchpadAction::Recent)
-            )
-            && !WindowsApi::alt_is_down()
+        use crate::core::ScratchpadAction as Pad;
+        // Cycle is checked before admitting its persistent connection below.
+        if matches!(
+            message,
+            SocketMessage::ToggleScratchpad(Pad::Recent | Pad::Add(_) | Pad::Remove(_))
+        ) && !self.prepare_pad_shortcut()?
         {
-            self.switcher_active = false;
+            return Ok(());
         }
 
         // A delayed request from the bar must never interrupt a gesture or switcher.
@@ -277,7 +291,9 @@ impl WindowManager {
             )
         {
             tracing::info!(target: "komorebi::workspace_pan", %message, "interactive workspace preview interrupted by a command");
-            self.cancel_workspace_pan()?;
+            // Finish the previous key press (or released swipe) before
+            // resolving a new target. A still-held gesture rolls back.
+            self.finish_workspace_pan_before_input()?;
         }
 
         #[allow(clippy::useless_asref)]
@@ -285,6 +301,7 @@ impl WindowManager {
         let initial_state = State::from(self.as_ref());
 
         let mut force_update_borders = false;
+        let mut workspace_target = None;
         match message {
             SocketMessage::Promote => self.promote_container_to_front()?,
             SocketMessage::PromoteSwap => self.promote_container_swap()?,
@@ -460,6 +477,10 @@ impl WindowManager {
             }
             SocketMessage::Minimize => {
                 Window::from(WindowsApi::foreground_window()?).minimize();
+            }
+            SocketMessage::ToggleWorkspaceMinimize => {
+                // Normal WinEvents own detachment, slot restoration and updates.
+                return self.toggle_workspace_minimize();
             }
             SocketMessage::LockMonitorWorkspaceContainer(
                 monitor_idx,
@@ -1178,13 +1199,7 @@ impl WindowManager {
                         .ok_or_eyre("there must be at least one workspace")?,
                 );
 
-                self.focus_workspace_towards(
-                    workspace_idx,
-                    Some(crate::animation::transition::SlideDirection::for_cycle(
-                        direction,
-                    )),
-                    |_| {},
-                )?;
+                workspace_target = Some(workspace_idx);
             }
             SocketMessage::CycleFocusEmptyWorkspace(direction) => {
                 // This is to ensure that even on an empty workspace on a secondary monitor, the
@@ -1227,7 +1242,7 @@ impl WindowManager {
                         );
                     }
 
-                    self.focus_workspace(workspace_idx)?;
+                    workspace_target = Some(workspace_idx);
                 }
             }
             SocketMessage::CloseWorkspace => {
@@ -1291,7 +1306,7 @@ impl WindowManager {
                 if let Some(monitor) = self.focused_monitor_mut()
                     && let Some(last_focused_workspace) = monitor.last_focused_workspace
                 {
-                    self.focus_workspace(last_focused_workspace)?;
+                    workspace_target = Some(last_focused_workspace);
                 }
 
                 self.focused_monitor_mut()
@@ -1312,7 +1327,7 @@ impl WindowManager {
                 }
 
                 if self.focused_workspace_idx().unwrap_or_default() != workspace_idx {
-                    self.focus_workspace(workspace_idx)?;
+                    workspace_target = Some(workspace_idx);
                 }
             }
             SocketMessage::FocusNearestEmptyWorkspace
@@ -1331,7 +1346,7 @@ impl WindowManager {
                 );
                 if let Some(target) = target {
                     if matches!(message, SocketMessage::FocusNearestEmptyWorkspace) {
-                        self.focus_workspace(target)?;
+                        workspace_target = Some(target);
                     } else if let Ok(hwnd) = WindowsApi::foreground_window()
                         && workspace.maximized_window.is_none()
                         && (workspace
@@ -1376,7 +1391,7 @@ impl WindowManager {
                     }
                 }
 
-                self.focus_workspace(workspace_idx)?;
+                workspace_target = Some(workspace_idx);
             }
             SocketMessage::FocusMonitorWorkspaceNumber(monitor_idx, workspace_idx) => {
                 let focused_monitor_idx = self.focused_monitor_idx();
@@ -1386,7 +1401,7 @@ impl WindowManager {
 
                 if focused_pair != (monitor_idx, workspace_idx) {
                     self.focus_monitor(monitor_idx)?;
-                    self.focus_workspace(workspace_idx)?;
+                    workspace_target = Some(workspace_idx);
                 }
             }
             SocketMessage::FocusNamedWorkspace(ref name) => {
@@ -1394,7 +1409,7 @@ impl WindowManager {
                     self.monitor_workspace_index_by_name(name)
                 {
                     self.focus_monitor(monitor_idx)?;
-                    self.focus_workspace(workspace_idx)?;
+                    workspace_target = Some(workspace_idx);
                 }
             }
             SocketMessage::ToggleWorkspaceLayer => {
@@ -1562,6 +1577,19 @@ impl WindowManager {
             SocketMessage::Query(query) => {
                 let response = match query {
                     StateQuery::FocusedMonitorIndex => self.focused_monitor_idx().to_string(),
+                    StateQuery::MinimizeContext => {
+                        if self.pan_active || self.workspace_pan.is_some() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{}:{}:{}:{}",
+                                self.focused_monitor_idx(),
+                                self.focused_workspace_idx()?,
+                                self.workspace_pan_token,
+                                self.pan_stream_connection
+                            )
+                        }
+                    }
                     StateQuery::FocusedWorkspaceIndex => self
                         .focused_monitor()
                         .ok_or_eyre("there is no monitor")?
@@ -2368,6 +2396,14 @@ if (!(Get-Process komorebi-bar -ErrorAction SilentlyContinue))
             | SocketMessage::IdentifyBorderOverflowApplication(_, _) => {}
         };
 
+        // Defer the snapshot until the windows actually land. In particular
+        // do not publish a focus command with the old workspace as its state.
+        if let Some(target) = workspace_target
+            && self.switch_workspace_command(target, &message)?
+        {
+            return Ok(());
+        }
+
         // Update list of known_hwnds and their monitor/workspace index pair
         self.update_known_hwnds();
 
@@ -2507,12 +2543,27 @@ pub fn read_commands_uds(
     result
 }
 
-// On Windows changing SO_RCVTIMEO on the writer after try_clone() does
-// not change the reader's one-second timeout. Only extend a held chord.
-fn arm_cycle_reader(reader: &BufReader<UnixStream>) -> std::io::Result<()> {
+// On Windows set SO_RCVTIMEO on the handle that actually reads. The clone
+// retains its original timeout if we only change the reply stream.
+fn set_interactive_reader(reader: &BufReader<UnixStream>, active: bool) -> std::io::Result<()> {
     reader
         .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(Duration::from_secs(if active { 30 } else { 1 })))
+}
+
+fn read_session_command(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    owns_gesture: bool,
+) -> std::io::Result<bool> {
+    while read_local_command(reader, line)? {
+        // A stationary touchpad sends just LF. Only a gesture stream may
+        // renew its lease this way. No WM lock, movement or velocity sample.
+        if !owns_gesture || line != "\n" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_commands_uds_stream(
@@ -2528,7 +2579,7 @@ fn read_commands_uds_stream(
     // perhaps whole-json objects for now, but termination is signalled by
     // socket shutdown.
     let mut line = String::new();
-    while read_local_command(&mut reader, &mut line)? {
+    while read_session_command(&mut reader, &mut line, *owns_gesture)? {
         let mut message = SocketMessage::from_str(&line)?;
         let cycling = matches!(
             message,
@@ -2538,22 +2589,13 @@ fn read_commands_uds_stream(
             break;
         }
         if cycling && !*owns_cycle {
-            arm_cycle_reader(&reader)?;
+            set_interactive_reader(&reader, true)?;
         }
 
         if let SocketMessage::DragColumn(hwnd, side) = message
             && !*owns_gesture
         {
             return crate::live_resize::column::serve(wm, &mut reader, &mut stream, hwnd, side);
-        }
-
-        // the fingers of a gesture can be still for longer than a command is waited for, and
-        // what they do next is told on this connection: it is closed when they have lifted
-        if matches!(
-            message,
-            SocketMessage::PanGesture(crate::core::PanGesture::Begin)
-        ) {
-            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         }
 
         let guard = if *owns_gesture
@@ -2589,11 +2631,7 @@ fn read_commands_uds_stream(
                 }
 
                 if cycling {
-                    if wm.pan_active
-                        || wm.workspace_pan.is_some()
-                        || wm.switcher_active
-                        || !wm.scratchpad.begin_cycle(connection)
-                    {
+                    if !wm.prepare_pad_shortcut()? || !wm.scratchpad.begin_cycle(connection) {
                         break;
                     }
                     *owns_cycle = true;
@@ -2604,6 +2642,7 @@ fn read_commands_uds_stream(
                         if connection < wm.pan_stream_connection {
                             continue;
                         }
+                        set_interactive_reader(&reader, true)?;
                         wm.pan_stream_connection = connection;
                         *owns_gesture = true;
                     } else if !owns_pan(*owns_gesture, wm.pan_stream_connection, connection) {
@@ -2628,7 +2667,7 @@ fn read_commands_uds_stream(
                 wm.process_command(message, &mut stream)?;
                 if terminal && !wm.pan_active {
                     *owns_gesture = false;
-                    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                    set_interactive_reader(&reader, false)?;
                 }
             }
         }
@@ -2759,7 +2798,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let mut reader = BufReader::new(server.try_clone().unwrap());
-        super::arm_cycle_reader(&reader).unwrap();
+        super::set_interactive_reader(&reader, true).unwrap();
         assert_eq!(
             reader.get_ref().read_timeout().unwrap(),
             Some(Duration::from_secs(30))
@@ -2771,6 +2810,36 @@ mod tests {
         assert!(super::read_local_command(&mut reader, &mut line).unwrap());
         assert_eq!(line.trim_end(), step);
         assert!(!super::read_local_command(&mut reader, &mut line).unwrap());
+    }
+
+    #[test]
+    fn stationary_pan_renews_only_the_active_reader_without_injecting_motion() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut reader = BufReader::new(server.try_clone().unwrap());
+        super::set_interactive_reader(&reader, true).unwrap();
+        assert_eq!(
+            reader.get_ref().read_timeout().unwrap(),
+            Some(Duration::from_secs(30))
+        );
+        let end = r#"{"type":"PanGesture","content":"End"}"#;
+        let mut line = String::new();
+        write!(client, "\n\n\n{end}\n\n").unwrap();
+        drop(client);
+        assert!(super::read_session_command(&mut reader, &mut line, true).unwrap());
+        assert_eq!(line.trim_end(), end);
+        super::set_interactive_reader(&reader, false).unwrap();
+        assert_eq!(
+            reader.get_ref().read_timeout().unwrap(),
+            Some(Duration::from_secs(1))
+        );
+        assert!(super::read_session_command(&mut reader, &mut line, false).unwrap());
+        assert_eq!(line, "\n");
+        assert!(SocketMessage::from_str(&line).is_err());
+        let mut lost = &b"\n\n"[..];
+        assert!(!super::read_session_command(&mut lost, &mut line, true).unwrap());
     }
 
     #[test]

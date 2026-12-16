@@ -108,7 +108,10 @@ impl MinimizedTiles {
 
 /// What the layout options of a workspace come to for the model.
 pub(crate) fn scrolling_options(layout_options: Option<LayoutOptions>) -> Options {
-    scrolling::scrolling_options(layout_options)
+    Options {
+        fill_single_tile: true,
+        ..scrolling::scrolling_options(layout_options)
+    }
 }
 
 /// How much wider than its column a window can be before it is taken to refuse to be narrower.
@@ -1308,7 +1311,9 @@ impl Workspace {
             return;
         };
 
-        if let Some(space) = self.scrolling.as_mut() {
+        if let Some(space) = self.scrolling.as_mut()
+            && !space.fills_single_tile()
+        {
             scrolling::resize(space, &id, direction, sizing, delta);
         }
     }
@@ -1343,9 +1348,21 @@ mod tests {
     }
 
     #[test]
+    fn restart_keeps_default_width_strip_at_the_same_viewport() {
+        let mut ws = restart_fixture();
+        let space = ws.scrolling.as_mut().unwrap();
+        space.pan_within_view(-195.0);
+        let before = space.active_x().unwrap();
+        let saved = ws.scrolling_for_restart().unwrap();
+        ws.scrolling = None;
+        ws.restore_scrolling(saved);
+        assert_eq!(ws.scrolling.as_ref().unwrap().active_x(), Some(before));
+    }
+
+    #[test]
     fn restart_restores_split_before_insertion_and_keeps_current_defaults() {
         let mut ws = restart_fixture();
-        assert!(ws.scrolling_for_restart().is_none());
+        assert!(ws.scrolling_for_restart().is_some());
         ws.consume_scrolling(OperationDirection::Right);
         ws.focus_container(1);
         let ids = ws.container_ids();
@@ -1686,11 +1703,87 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_window_does_not_resize_the_others() {
+    fn solo_tile_fills_work_area_then_recovers_dragged_width() {
+        for survivor in [1, 2] {
+            let mut ws = workspace(2, 2);
+            ws.focus_container((survivor - 1) as usize);
+            ws.layout_scrolling(&AREA, 0);
+            let id = ws.focused_container().unwrap().id.clone();
+            ws.resize_scrolling_column(OperationDirection::Right, Sizing::Decrease, 246);
+            let saved = ws.scrolling.as_ref().unwrap().column_sizing(&id);
+            assert_eq!(saved, Some((Some(ColumnWidth::Fixed(477)), false)));
+            ws.remove_window(3 - survivor).unwrap();
+            ws.set_scrolling_columns(1);
+            let mut expected = AREA;
+            expected.add_padding(4);
+            for _ in 0..3 {
+                let solo = ws.layout_scrolling(&AREA, 4);
+                assert_eq!(solo[0].rect, expected);
+                assert_eq!(ws.scrolling_lefts(), [(survivor, 0, true)]);
+                ws.resize_scrolling_column(OperationDirection::Left, Sizing::Decrease, 60);
+                assert_eq!(ws.scrolling.as_ref().unwrap().column_sizing(&id), saved);
+            }
+
+            let mut other = Container::default();
+            other.add_window(Window::from(3));
+            ws.insert_container_at_idx(1, other);
+            ws.set_scrolling_columns(2);
+            let pair = ws.layout_scrolling(&AREA, 0);
+            assert_eq!(pair[0].rect.right, 477);
+            assert_eq!(pair[1].rect.right, 600);
+        }
+    }
+
+    #[test]
+    fn solo_fill_survives_restart_without_persisting_a_full_width_override() {
+        let mut ws = workspace(2, 0);
+        ws.insert_container_at_idx(0, Container::default());
+        ws.insert_container_at_idx(1, Container::default());
+        ws.layout_scrolling(&AREA, 0);
+        let id = ws.containers()[1].id.clone();
+        ws.scrolling
+            .as_mut()
+            .unwrap()
+            .set_width(&id, ColumnWidth::Proportion(2.0 / 3.0));
+        ws.containers_mut().pop_front();
+        ws.focus_container(0);
+        assert_eq!(ws.layout_scrolling(&AREA, 0)[0].rect, AREA);
+        let saved = ws.scrolling_for_restart().unwrap();
+        ws.scrolling = None;
+        ws.restore_scrolling(saved);
+        let area = Rect {
+            right: 1500,
+            ..AREA
+        };
+        assert_eq!(ws.layout_scrolling(&area, 0)[0].rect, area);
+        ws.insert_container_at_idx(1, Container::default());
+        assert_eq!(ws.layout_scrolling(&area, 0)[0].rect.right, 1000);
+    }
+
+    #[test]
+    fn solo_fill_counts_tiles_and_keeps_split_width_on_restore() {
+        let mut ws = workspace(2, 2);
+        ws.focus_container(0);
+        ws.layout_scrolling(&AREA, 0);
+        ws.resize_scrolling_column(OperationDirection::Right, Sizing::Decrease, 120);
+        ws.consume_scrolling(OperationDirection::Right);
+        let split = ws.layout_scrolling(&AREA, 0);
+        assert_eq!(split[0].rect.right, 540);
+        assert_eq!(split[1].rect.right, 540);
+        minimize_tile(&mut ws, 2);
+        assert_eq!(ws.layout_scrolling(&AREA, 0)[0].rect, AREA);
+        assert!(ws.restore_minimized_tile(Window::from(2)));
+        assert_eq!(ws.layout_scrolling(&AREA, 0), split);
+    }
+
+    #[test]
+    fn opening_a_window_preserves_existing_multi_tile_widths() {
         let mut workspace = workspace(3, 1);
+        assert_eq!(workspace.layout_scrolling(&AREA, 0)[0].rect, AREA);
+        workspace.new_container_for_window(Window::from(2));
         let before = workspace.layout_scrolling(&AREA, 0)[0].rect.right;
 
-        for hwnd in 2..=5 {
+        for hwnd in 3..=5 {
             let mut container = Container::default();
             container.add_window(Window::from(hwnd));
             let idx = workspace

@@ -213,8 +213,6 @@ impl WindowManager {
 
     #[tracing::instrument(skip(self, state))]
     pub fn apply_state(&mut self, mut state: State, at_startup: bool) {
-        let mut can_apply = true;
-
         let state_monitors_len = state.monitors.elements().len();
         let current_monitors_len = self.monitors.elements().len();
         if state_monitors_len != current_monitors_len {
@@ -226,41 +224,17 @@ impl WindowManager {
             return;
         }
 
-        for monitor in state.monitors.elements() {
-            for workspace in monitor.workspaces() {
-                for container in workspace.containers() {
-                    for window in container.windows() {
-                        if window.exe().is_err() {
-                            can_apply = false;
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(window) = workspace.maximized_window
-                    && window.exe().is_err()
-                {
-                    can_apply = false;
-                    break;
-                }
-
-                if let Some(container) = &workspace.monocle_container {
-                    for window in container.windows() {
-                        if window.exe().is_err() {
-                            can_apply = false;
-                            break;
-                        }
-                    }
-                }
-
-                for window in workspace.floating_windows() {
-                    if window.exe().is_err() {
-                        can_apply = false;
-                        break;
-                    }
-                }
-            }
-        }
+        let can_apply = if at_startup && !state.restart_owners.is_empty() {
+            state.prune_restart()
+        } else {
+            state
+                .monitors
+                .elements()
+                .iter()
+                .flat_map(|monitor| monitor.workspaces())
+                .flat_map(crate::state::restart_windows)
+                .all(|win| win.exe().is_ok())
+        };
 
         if can_apply {
             if at_startup {
@@ -1525,6 +1499,10 @@ impl WindowManager {
     // Both exits must attempt to unhide windows even if the state file cannot be saved.
     fn shutdown(&mut self, ignore_restore: bool, exit_code: i32) -> ! {
         crate::remember_window_mode::flush();
+        // Serialize a committed layout, never temporary preview coordinates.
+        if let Err(error) = self.finish_workspace_pan_before_input() {
+            tracing::warn!("could not settle workspace before saving: {error}");
+        }
         self.abort_pan_for_workspace_switch();
         let state = &State::for_restart(self);
         let path = temp_dir().join("komorebi.state.json");
@@ -4039,8 +4017,10 @@ impl WindowManager {
         let _pending = transition::PendingGuard;
 
         let monitor = self
-            .focused_monitor_mut()
+            .monitors
+            .focused_mut()
             .ok_or_eyre("there is no workspace")?;
+        let changed_workspace = monitor.focused_workspace_idx() != idx;
 
         if let Some(direction) = direction
             && let Some(plan) = workspace_transition_plan(monitor, idx, direction)
@@ -4054,6 +4034,9 @@ impl WindowManager {
             prepare(workspace);
         }
 
+        if changed_workspace && !self.is_paused {
+            self.float_layer.prepare_restore(monitor);
+        }
         monitor.load_focused_workspace(mouse_follows_focus)?;
 
         self.update_focused_workspace(false, true)

@@ -37,13 +37,23 @@ Run the commands below in PowerShell 7 in the installed directory. The repositor
 .\komodesk.ps1 undo layout -Apply
 ```
 
-Changes require `-Apply`. Reload whkd with the original Alt+O and Komorebi with Alt+Shift+O. YASB watches its files when configured to do so. New application rules apply on the next matching main window. The key editor checks common whkd keys, local duplicates and some reserved combinations. Check conflicts with other software separately. AutoHotkey bindings such as Left Win, Win+number and Alt+Z are managed separately.
+Changes require `-Apply`. Reload whkd with the original Alt+O and Komorebi with Alt+Shift+O. YASB watches its files when configured to do so. New application rules apply on the next matching main window. The key editor checks common whkd keys, local duplicates and some reserved combinations. Check conflicts with other software separately. AutoHotkey bindings such as Left Win, Win+number, Alt+Z and Alt+Shift+Z are managed separately.
 
 One prior copy per file lives in `%LOCALAPPDATA%\KomoDesk-History`. Layout, pad and switch share `komorebi.json`, so `undo layout` rolls back the last change to any of them. Hover and press also share a file. Undo stops if another program has changed the file.
 
 ## Fullscreen and workspaces
 
-Live tracking requires a Windows Precision Touchpad. Setup clears the four native three-finger swipe actions so the bridge can forward movement to Komorebi. Sign out and back in if Windows still handles the old gestures. Swipe horizontally to browse columns and vertically to switch workspaces. Cancel a swipe by reversing it. Native fullscreen apps stay on their workspace. The bar fades between normal and fullscreen workspaces and stays hidden between two fullscreen workspaces.
+Drag any edge or corner of a managed window to resize it. You can also hold left Alt and drag with the left mouse button inside the window near that edge or corner. The pointer stays where you pressed while mouse or touchpad movement changes the size. Release the button to keep the size or press Esc to undo the drag. Title bars and in-app splitters keep their usual behavior.
+
+Tiled windows resize along the axes available in their layout. In Scrolling, both methods bring the column into view first and use the same snap points. Dragging a border at the screen limit keeps that outer edge in place and adjusts the opposite edge. Drag the top or bottom of a tile in a vertically split column to adjust its height.
+
+Live tracking requires a Windows Precision Touchpad. Setup clears the four native three-finger swipe actions so the bridge can forward movement to Komorebi. Sign out and back in if Windows still handles the old gestures.
+
+Swipe horizontally to browse columns or vertically to switch workspaces. Once the windows start moving, keep all three fingers down to pause for as long as you like. Continue from that position, slide back to cancel, or lift to settle. A session lock, device removal or broken connection cancels the gesture.
+
+On a single display with workspace animations enabled and the hiding behavior set to Cloak, Alt+number, Alt+W/S and vertical swipes share the same slide. Regular floats travel with their tiles. A number key goes straight to the chosen workspace in one slide.
+
+Fullscreen videos and presentations stay on their workspace. The bar fades out as you move into fullscreen and fades back in as you leave. It stays hidden when switching between two fullscreen workspaces.
 
 Alt+Tab scrolls an offscreen column into view. Activating an existing tiled or floating window from a notification returns to its home workspace and restores it if minimized. Different windows of one app can belong to different workspaces. Background updates alone should leave focus unchanged.
 
@@ -77,7 +87,11 @@ By default, `hide_floats_on_alt_tab` minimizes regular floats on the source work
 
 Click a dimmed tile icon to restore its slot. In VST, minimizing the main window promotes the next tile temporarily. Restoration uses surviving neighbors if the layout changed. A clean restart tries to recover minimized windows and Scratchpad visibility in the same sign-in session.
 
-Alt+Z remembers one window per monitor and workspace until restoration, closure or script restart. Holding Z does not repeat. Tap Left Win for less than 550 ms. Use Right Win or Ctrl+Esc for Start. Win+1 and Win+2 replace taskbar shortcuts on the number row. Win+Esc and Win+Space retain their system behavior.
+Alt+Z minimizes the current window. If Windows automatically focuses a neighbour, pressing Alt+Z again restores the original window even after a pause. A mouse click, typing, another shortcut or an intentional focus change ends the sequence. Holding Z does not repeat.
+
+Alt+Shift+Z restores every minimized tile and regular float on this workspace. If none are minimized, it minimizes them all. It leaves Scratchpad, other workspaces and dialogs without a minimize button alone.
+
+Tap Left Win for less than 550 ms. Use Right Win or Ctrl+Esc for Start. Win+1 and Win+2 replace taskbar shortcuts on the number row. Win+Esc and Win+Space retain their system behavior.
 
 ## Verification and recovery
 
@@ -109,7 +123,7 @@ The repository includes modified Komorebi and launcher sources. Both YASB instal
 
 ## Stability and tests
 
-The Komorebi DWM task runs KomorebiStartup.exe after desktop readiness. YASB Reborn runs YasbStartup.exe and waits for its child without PowerShell polling. Startup validates current-user interactive tasks and attempts to roll back newly launched components, tasks and gestures on failure. Inspect rollback warnings. A same-boot restart restores Scrolling geometry only when window identities and order match. Restart state contains identifiers and app details. Keep it private.
+The Komorebi DWM task runs KomorebiStartup.exe after desktop readiness. YASB Reborn runs YasbStartup.exe and waits for its child without PowerShell polling. Startup validates current-user interactive tasks and attempts to roll back newly launched components, tasks and gestures on failure. Inspect rollback warnings. After a clean Komorebi restart during the same Windows session, surviving windows return to their workspaces in the saved order and layout. Komorebi checks both window handles and process IDs and skips closed or replaced windows. Scrolling also restores the viewport, column widths, full-width mode, groups and tile heights. Restart state contains identifiers and app details. Keep it private.
 
 The bar requests a refresh after 650 ms without a workspace notification and discards stale results. Local commands are limited to 1 MiB and 64 concurrent connections. Optional TCP listens on loopback and closes idle clients after 30 seconds. It has no authentication. Do not forward it. Gestures and drags use the local socket.
 

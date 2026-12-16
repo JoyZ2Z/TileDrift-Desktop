@@ -12,7 +12,7 @@
 
 [快速安装](#快速安装) · [常用操作](#常用操作) · [自定义设置](#自定义设置) · [检查与恢复](#检查与恢复) · [完整指南](docs/guide.zh-CN.md)
 
-全新安装时，工作区 I 默认使用 Scrolling，只有一列时占满可用宽度，有两列后默认并排。其余工作区默认使用 Vertical Stack。可在 [布局模板](templates/komorebi/komorebi.json) 中分别设置。
+全新安装时，工作区 I 默认使用 Scrolling，默认并排显示两列。只剩一扇平铺窗口时，它会临时铺满工作区，保留顶栏和间距。打开或还原另一扇平铺窗口后，原来的列宽会自动恢复。浮窗和 Scratchpad 成员不计入平铺窗口数量。其余工作区默认使用 Vertical Stack。可在 [布局模板](templates/komorebi/komorebi.json) 中分别设置。
 
 ## 快速安装
 
@@ -32,7 +32,7 @@ cd tiledrift-desktop
 
 - **只预览配置**时在克隆后用 `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` 。此模式只准备配置和快捷方式，不启动桌面或注册任务。
 - **使用触控板**时，三指跟手滑动需要 Windows Precision Touchpad。如果仍触发系统手势，注销后重新登录。
-- **Scratchpad 快捷键、Alt+Z 和 Alt 拖动**需要另装 AutoHotkey v2。启用后，短按左 Win、Win+1、Win+2 和 Win+· 由 Scratchpad 接管。用 Ctrl+Esc 或右 Win 打开开始菜单。
+- **Scratchpad 快捷键、Alt+Z、Alt+Shift+Z 和 Alt 拖动**需要另装 AutoHotkey v2。启用后，短按左 Win、Win+1、Win+2 和 Win+· 由 Scratchpad 接管。用 Ctrl+Esc 或右 Win 打开开始菜单。
 
 已有安装时，请先阅读[升级与恢复说明](docs/guide.zh-CN.md#检查与恢复)，保留自己的 `profiles`。
 
@@ -46,7 +46,8 @@ cd tiledrift-desktop
 | 移动窗口或 Scrolling 列 | Alt+Shift+W/A/S/D。四指横滑交换左右列 |
 | 与左邻窗合为一列 / 拆回独立列 | Alt+Shift+← / Alt+Shift+G |
 | 调整列宽 / 切换整列满宽 | 左 Alt + 鼠标左键横拖 / Alt+F |
-| 最小化当前窗口，再按还原刚才收起的窗口 | Alt+Z |
+| 最小化当前窗口，中间没有其他操作时再按还原 | Alt+Z |
+| 还原当前工作区所有已最小化窗口，没有已最小化窗口时全部收起 | Alt+Shift+Z |
 | 收起或召回 Scratchpad | 短按左 Win |
 | 加入并记住 / 移出并忘记 | Win+1 / Win+2 |
 | 在最近两个成员之间往返 / 浏览全部成员 | Win+· 后松开 Win / 按住 Win 连点 ·（数字 1 左边的键） |
@@ -59,7 +60,7 @@ cd tiledrift-desktop
 | 移动窗口到最近的空工作区 | Alt+Shift+N |
 | 打开或收起大字版 whkd 快捷键指南 | Alt+I 或 [whkdrc](templates/komorebi/whkdrc) |
 
-**Scrolling 调宽**时，按住左 Alt，在窗口左侧或右侧三分之一区域用左键横拖。指针保持自由移动。接近 1/3、1/2、2/3 或满宽时会吸住，当前窗口的边框会变绿。继续拖即可平滑脱离，松手或取消时恢复原色。从档位起拖也可直接微调。满宽保留顶栏和间距，直接拖边框不吸附。
+**Scrolling 调宽**时，可以直接拖左右边框，也可以按住左 Alt，在窗口左侧或右侧三分之一区域用左键横拖。两种操作都让指针停在原位，吸附档位相同。接近 1/3、1/2、2/3 或满宽时会吸住，当前窗口的边框会变绿。继续拖即可平滑脱离，松手或取消时恢复原色。从档位起拖也可直接微调。满宽保留顶栏和间距。
 
 起拖时会检查同一列各窗口的最小宽度，跳过放不下这一列的档位。例如某个应用要求的宽度超过三分之一屏，仍可吸附到半屏或更宽的档位。
 

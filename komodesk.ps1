@@ -179,7 +179,7 @@ switch ($Command) {
         } else { $matchesKey=$keys }
         if (!$Value) { Show-Result @($matchesKey|Select-Object Key,Action); return }
         $new=Get-Chord $Value
-        if (!$Name -or $new -in $keys.Key -or $new -in 'alt + z','alt + tab','alt + f4','ctrl + shift + escape') {
+        if (!$Name -or $new -in $keys.Key -or $new -in 'alt + z','alt + shift + z','alt + tab','alt + f4','ctrl + shift + escape') {
             throw "Reserved or duplicate shortcut: $new"
         }
         $m=$matchesKey[0]

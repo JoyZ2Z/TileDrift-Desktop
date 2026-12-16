@@ -63,6 +63,8 @@ pub struct State {
     #[serde(default)]
     pub scratchpad: Vec<isize>,
     // Only written on a clean daemon exit, never in IPC notifications.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) restart_owners: HashMap<isize, u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     restart_minimized: Vec<(usize, usize, isize, u32, MinimizedOrigin)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -111,12 +113,144 @@ fn staging_failure_cleans_up_its_own_file() {
     std::fs::remove_dir(root).unwrap();
 }
 
+// Work on the deserialized value only. The live removal paths would focus,
+// unmaximize or hide real windows during startup.
+pub(crate) fn restart_windows(ws: &Workspace) -> impl Iterator<Item = &crate::Window> {
+    ws.containers()
+        .iter()
+        .chain(&ws.monocle_container)
+        .flat_map(|c| c.windows())
+        .chain(ws.floating_windows())
+        .chain(&ws.maximized_window)
+}
+
+fn keep_restart_members(ws: &mut Workspace, keep: impl Fn(isize) -> bool) {
+    let prune_stack = |c: &mut crate::container::Container| {
+        let focused = c.focused_window().copied();
+        let index = c.focused_window_idx();
+        c.windows_mut().retain(|win| keep(win.hwnd));
+        c.focus_window(
+            focused
+                .and_then(|win| c.idx_for_window(win.hwnd))
+                .unwrap_or_else(|| index.min(c.windows().len().saturating_sub(1))),
+        );
+    };
+    let selected = ws.focused_container().map(|c| c.id.clone());
+    let index = ws.focused_container_idx();
+    for i in (0..ws.containers().len()).rev() {
+        let c = &mut ws.containers_mut()[i];
+        prune_stack(c);
+        if !c.windows().is_empty() || c.is_preselect() {
+            continue;
+        }
+        ws.containers_mut().remove(i);
+        if i < ws.resize_dimensions.len() {
+            ws.resize_dimensions.remove(i);
+        }
+        if i < ws.latest_layout.len() {
+            ws.latest_layout.remove(i);
+        }
+        for saved in [
+            &mut ws.monocle_container_restore_idx,
+            &mut ws.maximized_window_restore_idx,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if *saved > i {
+                *saved -= 1;
+            }
+        }
+    }
+    ws.focus_container(
+        selected
+            .and_then(|id| ws.containers().iter().position(|c| c.id == id))
+            .unwrap_or_else(|| index.min(ws.containers().len().saturating_sub(1))),
+    );
+    if let Some(c) = ws.monocle_container.as_mut() {
+        prune_stack(c);
+        if c.windows().is_empty() {
+            ws.monocle_container = None;
+            ws.monocle_container_restore_idx = None;
+        }
+    }
+    if ws.maximized_window.is_some_and(|win| !keep(win.hwnd)) {
+        ws.maximized_window = None;
+        ws.maximized_window_restore_idx = None;
+    }
+    let focused = ws.focused_floating_window().copied();
+    ws.floating_windows_mut().retain(|win| keep(win.hwnd));
+    let index = ws
+        .floating_windows()
+        .iter()
+        .position(|w| Some(*w) == focused)
+        .unwrap_or(0);
+    ws.floating_windows.focus(index);
+    if ws.floating_windows().is_empty() {
+        ws.layer = crate::workspace::WorkspaceLayer::Tiling;
+    }
+}
+
+#[test]
+fn restart_prunes_only_missing_members_and_keeps_indices_aligned() {
+    use crate::{Window, container::Container, workspace::WorkspaceLayer};
+    let mut ws = Workspace::default();
+    for id in 1..=3 {
+        let mut c = Container::default();
+        c.windows_mut().push_back(Window::from(-id));
+        ws.containers_mut().push_back(c);
+        let rect = Rect {
+            left: id as i32 * 100,
+            ..Default::default()
+        };
+        ws.latest_layout.push(rect);
+        ws.resize_dimensions.push(Some(rect));
+    }
+    ws.focus_container(2);
+    let c = ws.focused_container_mut().unwrap();
+    c.windows_mut().push_back(Window::from(-4));
+    c.focus_window(1);
+    ws.floating_windows_mut()
+        .extend([Window::from(-5), Window::from(-6)]);
+    ws.floating_windows.focus(1);
+    ws.layer = WorkspaceLayer::Floating;
+    keep_restart_members(&mut ws, |h| ![-2, -3, -5].contains(&h));
+    assert_eq!(
+        restart_windows(&ws).map(|w| w.hwnd).collect::<Vec<_>>(),
+        [-1, -4, -6]
+    );
+    assert_eq!(ws.focused_container_idx(), 1);
+    assert_eq!(
+        ws.focused_container()
+            .unwrap()
+            .focused_window()
+            .unwrap()
+            .hwnd,
+        -4
+    );
+    assert_eq!(ws.latest_layout[1].left, 300);
+    assert_eq!(ws.resize_dimensions[1], Some(ws.latest_layout[1]));
+    assert_eq!(ws.focused_floating_window().unwrap().hwnd, -6);
+    assert_eq!(ws.layer, WorkspaceLayer::Floating);
+    keep_restart_members(&mut ws, |h| h != -6);
+    assert_eq!(ws.layer, WorkspaceLayer::Tiling);
+    assert_eq!(ws.focused_container_idx(), 1);
+}
+
 impl State {
     pub fn for_restart(wm: &WindowManager) -> Self {
         let mut state = Self::from(wm);
         state.restart_pad = wm.scratchpad.for_restart();
+        for &hwnd in &state.scratchpad {
+            state
+                .restart_owners
+                .insert(hwnd, crate::Window::from(hwnd).process_id());
+        }
         for (m, monitor) in wm.monitors().iter().enumerate() {
             for (w, ws) in monitor.workspaces().iter().enumerate() {
+                state
+                    .restart_owners
+                    .extend(restart_windows(ws).map(|win| (win.hwnd, win.process_id())));
                 if let Some(strip) = ws.scrolling_for_restart() {
                     state.restart_scrolling[format!("{m}:{w}")] = strip;
                 }
@@ -130,6 +264,49 @@ impl State {
             }
         }
         state
+    }
+
+    // Only trust survivors from the same process. Older snapshots without
+    // ownership metadata still use the previous strict validation.
+    pub(crate) fn prune_restart(&mut self) -> bool {
+        let mut any_live = false;
+        for (m, monitor) in self.monitors.elements_mut().iter_mut().enumerate() {
+            for (w, ws) in monitor.workspaces_mut().iter_mut().enumerate() {
+                let mut missing = std::collections::HashSet::new();
+                for win in restart_windows(ws) {
+                    let pid = win.process_id();
+                    if pid != 0 && self.restart_owners.get(&win.hwnd) == Some(&pid) {
+                        any_live = true;
+                    } else {
+                        missing.insert(win.hwnd);
+                    }
+                }
+                if !missing.is_empty() {
+                    tracing::info!(
+                        monitor = m,
+                        workspace = w,
+                        removed = missing.len(),
+                        "discarding stale restart windows"
+                    );
+                    keep_restart_members(ws, |h| !missing.contains(&h));
+                    if let Some(strip) = self.restart_scrolling.get_mut(format!("{m}:{w}")) {
+                        ws.prune_restart_strip(strip, &missing);
+                    }
+                }
+            }
+        }
+        // Do not import a stale desktop on a later login. A live parked
+        // member or minimized window is also a valid sign of continuity.
+        any_live
+            || self.scratchpad.iter().any(|&h| {
+                self.restart_owners
+                    .get(&h)
+                    .is_some_and(|&pid| pid != 0 && crate::Window::from(h).process_id() == pid)
+            })
+            || self
+                .restart_minimized
+                .iter()
+                .any(|&(_, _, h, pid, _)| pid != 0 && crate::Window::from(h).process_id() == pid)
     }
 
     pub(crate) fn recover_minimized(&mut self) {
@@ -405,6 +582,7 @@ impl From<&WindowManager> for State {
             monitor_usr_idx_map: wm.monitor_usr_idx_map.clone(),
             pan_active: wm.pan_active,
             scratchpad: wm.scratchpad.handles(),
+            restart_owners: HashMap::new(),
             restart_minimized: Vec::new(),
             restart_pad: Vec::new(),
             restart_scrolling: serde_json::Value::Null,

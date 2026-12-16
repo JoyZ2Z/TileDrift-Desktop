@@ -45,6 +45,7 @@ try {
     }
     Assert-Rejected { & $cli keys Alt+Q Shift+Alt+T -Apply } 'duplicate'
     Assert-Rejected { & $cli keys Alt+Q Alt+Z -Apply } 'Reserved'
+    Assert-Rejected { & $cli keys Alt+Q Shift+Alt+Z -Apply } 'Reserved'
     Assert-Rejected { & $cli layout alpha 256 -Apply } 'integer'
     Assert-Rejected { & $cli motion pill -1 -Apply } 'integer'
     Assert-Rejected { & $cli pad add Weixin.exe -Apply } 'Found'

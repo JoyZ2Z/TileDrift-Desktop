@@ -1,12 +1,13 @@
-//! Scrolling Alt-resizes have one writer for their whole lifetime. The hotkey
-//! supplies desktop coordinates. No SC_SIZE, raw input or cursor clipping.
-use super::edge::{Bounds, Side};
+//! Alt and all eight frame grips share one writer from press to release.
+//! The hotkey supplies desktop pixels. No SC_SIZE, raw input or cursor clipping.
+use super::edge::Side;
 use super::*;
-use crate::core::SocketMessage;
+use crate::animation::native_dispatcher::NativeDispatcher;
+use crate::core::{Axis, Layout, LayoutOptions, SocketMessage};
 use crate::workspace::Workspace;
 use komorebi_layouts::scrolling::MINIMUM_COLUMN_WIDTH;
 use komorebi_scrolling::ColumnWidth;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use uds_windows::UnixStream;
 
 /// The input coordinate is always in desktop pixels. A small, continuous
@@ -127,6 +128,7 @@ struct ColumnDrag {
     ids: Vec<String>,
     index: usize,
     side: Side,
+    horizontal: bool,
     inner: bool,
     width: Width,
     pointer: i32,
@@ -210,7 +212,7 @@ impl Landing {
     }
 }
 
-fn place_width(
+pub(super) fn place_width(
     space: &mut ScrollingSpace<String>,
     id: &String,
     side: Side,
@@ -233,12 +235,50 @@ fn place_width(
     space.constrain_resize(side == Side::Right);
 }
 
+fn scrolling_tiles(ws: &Workspace) -> bool {
+    ws.tile && ws.is_scrolling() && ws.maximized_window.is_none() && ws.monocle_container.is_none()
+}
+
 fn eligible(ws: &Workspace) -> bool {
-    ws.tile
-        && ws.layer == WorkspaceLayer::Tiling
-        && ws.is_scrolling()
-        && ws.maximized_window.is_none()
-        && ws.monocle_container.is_none()
+    scrolling_tiles(ws) && ws.layer == WorkspaceLayer::Tiling
+}
+
+fn floating(ws: &Workspace, hwnd: isize) -> bool {
+    ws.floating_windows().iter().any(|w| w.hwnd == hwnd)
+}
+
+// Only the visible member of a stack can own a grip. Never capture a
+// foreign dialog or an inactive workspace based on the cursor icon alone.
+fn can_grab_border(ws: &Workspace, hwnd: isize) -> bool {
+    floating(ws, hwnd)
+        || (ws.tile
+            && ws.monocle_container.is_none()
+            && ws.maximized_window.is_none()
+            && matches!(ws.layout, Layout::Default(_))
+            && ws
+                .containers()
+                .iter()
+                .any(|c| c.focused_window().is_some_and(|w| w.hwnd == hwnd)))
+}
+
+fn focus_landed(ws: &Workspace, hwnd: isize) -> bool {
+    (floating(ws, hwnd)
+        || (ws.layer == WorkspaceLayer::Tiling
+            && ws
+                .focused_container()
+                .and_then(|c| c.focused_window())
+                .is_some_and(|w| w.hwnd == hwnd)))
+        && !NativeDispatcher::position_pending(hwnd)
+}
+
+// WMSZ_* for Alt, WM_NCHITTEST for an actual window border. Normalize once
+// before choosing an anchor, including when focusing scrolls the viewport.
+fn column_grip(grip: u8) -> Option<u8> {
+    match grip {
+        10..=17 => Some(grip - 9),
+        1..=8 => Some(grip),
+        _ => None,
+    }
 }
 
 impl ColumnDrag {
@@ -270,7 +310,7 @@ impl ColumnDrag {
     }
 
     fn new(ws: &Workspace, index: usize, grip: u8) -> Option<Self> {
-        if !eligible(ws) || !matches!(grip, 1 | 2 | 4 | 5 | 7 | 8) {
+        if !eligible(ws) || !(1..=8).contains(&grip) {
             return None;
         }
         let id = &ws.containers().get(index)?.id;
@@ -284,7 +324,7 @@ impl ColumnDrag {
         } else {
             Side::Right
         };
-        let inner = !Bounds::new(&origin, index, resize_room(ws)?)?.flush(side);
+        let inner = !edge::flush(&origin, index, resize_room(ws)?, side)?;
         let height_sign = if origin.column_of(id)?.len() == 1 {
             0
         } else {
@@ -295,11 +335,14 @@ impl ColumnDrag {
             }
         };
         let width = Width::new(&origin, id)?;
+        // A lone tile has no divider. Never save a drag against its temporary width.
+        let horizontal = !origin.fills_single_tile() && !grip.is_multiple_of(3);
         Some(Self {
             origin,
             ids,
             index,
             side,
+            horizontal,
             inner,
             width,
             pointer: 0,
@@ -312,7 +355,9 @@ impl ColumnDrag {
         let dx = x - self.pointer;
         self.pointer = x;
         let before = self.width.px;
-        self.width.advance(self.side.width_delta(dx));
+        if self.horizontal {
+            self.width.advance(self.side.width_delta(dx));
+        }
         let height = self.height_sign * y;
         if before == self.width.px && self.height == height {
             return false;
@@ -351,6 +396,169 @@ impl ColumnDrag {
     }
 }
 
+// WMSZ_* encodes independent horizontal and vertical grips. Use the
+// pressed rectangle as origin even if an application is several frames late.
+fn dragged_rect(start: Rect, grip: u8, dx: i32, dy: i32, minimum: (i32, i32)) -> Rect {
+    let mut r = start;
+    match grip % 3 {
+        1 => {
+            r.right = (start.right - dx).max(minimum.0);
+            r.left += start.right - r.right;
+        }
+        2 => r.right = (start.right + dx).max(minimum.0),
+        _ => {}
+    }
+    match grip / 3 {
+        1 => {
+            r.bottom = (start.bottom - dy).max(minimum.1);
+            r.top += start.bottom - r.bottom;
+        }
+        2 => r.bottom = (start.bottom + dy).max(minimum.1),
+        _ => {}
+    }
+    r
+}
+
+struct Split {
+    layout: Layout,
+    flip: Option<Axis>,
+    options: Option<LayoutOptions>,
+    ids: Vec<String>,
+    dimensions: Vec<Option<Rect>>,
+    tiles: Vec<Rect>,
+    index: usize,
+    side: u8,
+    last: Rect,
+}
+
+impl Split {
+    fn matches(&self, ws: &Workspace, hwnd: isize) -> bool {
+        ws.layer == WorkspaceLayer::Tiling
+            && ws.focused_container_idx() == self.index
+            && ws.layout == self.layout
+            && ws.layout_flip == self.flip
+            && ws.layout_options == self.options
+            && ws.containers().iter().map(|c| &c.id).eq(self.ids.iter())
+            && ws.containers()[self.index]
+                .focused_window()
+                .is_some_and(|w| w.hwnd == hwnd)
+    }
+
+    fn restore(&self, ws: &mut Workspace) {
+        ws.resize_dimensions.clone_from(&self.dimensions);
+        ws.latest_layout.clone_from(&self.tiles);
+    }
+}
+
+enum Drag {
+    Column(Box<ColumnDrag>),
+    Split(Box<Split>),
+    Float {
+        side: u8,
+        start: Rect,
+        target: Rect,
+        minimum: (i32, i32),
+    },
+}
+
+impl Drag {
+    fn new(ws: &Workspace, hwnd: isize, side: u8) -> Option<Self> {
+        if floating(ws, hwnd) {
+            let start = WindowsApi::window_rect(hwnd).ok()?;
+            return Some(Self::Float {
+                side,
+                start,
+                target: start,
+                minimum: (100, 60),
+            });
+        }
+        let index = ws.container_idx_for_window(hwnd)?;
+        if ws.is_scrolling() {
+            return Some(Self::Column(Box::new(ColumnDrag::new(ws, index, side)?)));
+        }
+        Some(Self::Split(Box::new(Split {
+            layout: ws.layout.clone(),
+            flip: ws.layout_flip,
+            options: ws.layout_options,
+            ids: ws.containers().iter().map(|c| c.id.clone()).collect(),
+            dimensions: ws.resize_dimensions.clone(),
+            tiles: ws.latest_layout.clone(),
+            index,
+            side: resize_drag_edge(ws, hwnd, side),
+            last: *ws.latest_layout.get(index)?,
+        })))
+    }
+
+    fn matches(&self, ws: &Workspace, hwnd: isize) -> bool {
+        can_grab_border(ws, hwnd)
+            && match self {
+                Self::Column(d) => d.matches(ws, hwnd),
+                Self::Split(d) => d.matches(ws, hwnd),
+                Self::Float { .. } => floating(ws, hwnd),
+            }
+    }
+
+    fn step(&mut self, wm: &mut WindowManager, dx: i32, dy: i32) -> eyre::Result<bool> {
+        match self {
+            Self::Column(d) => Ok(d.step(wm.focused_workspace_mut()?, dx, dy)),
+            Self::Float {
+                side,
+                start,
+                target,
+                minimum,
+            } => {
+                let next = dragged_rect(*start, *side, dx, dy, *minimum);
+                Ok(std::mem::replace(target, next) != next)
+            }
+            Self::Split(d) => {
+                let start = d.tiles[d.index];
+                let next = dragged_rect(start, d.side, dx, dy, (1, 1));
+                if next == d.last {
+                    return Ok(false);
+                }
+                d.restore(wm.focused_workspace_mut()?);
+                for (edge, sizing, by) in edges_moved(&start, &next) {
+                    wm.resize_window(edge, sizing, by, false)?;
+                }
+                d.last = next;
+                Ok(true)
+            }
+        }
+    }
+
+    fn cancel(&mut self, ws: &mut Workspace) {
+        match self {
+            Self::Column(d) => ws.scrolling = Some(d.origin.clone()),
+            Self::Split(d) => d.restore(ws),
+            Self::Float { start, target, .. } => *target = *start,
+        }
+    }
+
+    fn render(&self, wm: &mut WindowManager, hwnd: isize, last: bool) -> eyre::Result<bool> {
+        if let Self::Float { target, .. } = self {
+            let frame = [(hwnd, *target)];
+            if last {
+                WindowsApi::position_animation_endpoint(&frame);
+                return Ok(true);
+            }
+            return Ok(WindowsApi::position_column_frame(&frame));
+        }
+        let offset = wm.work_area_offset;
+        let _frame = Snapping::new(!last);
+        let (layout, submitted) = native_frame::with_column_frame(|| {
+            if last {
+                wm.update_focused_workspace(false, false)
+            } else {
+                wm.focused_monitor_mut()
+                    .ok_or_else(|| eyre::eyre!("missing resize monitor"))?
+                    .update_focused_workspace(offset)
+            }
+        });
+        layout?;
+        Ok(submitted)
+    }
+}
+
 // One bounded line [phase, dx, dy] per acknowledged frame. No button state,
 // window property, listener or timer survives the connection. A dropped client
 // commits the last visible frame, just like lifting the button.
@@ -366,9 +574,17 @@ fn sample(input: &mut impl BufRead) -> std::io::Result<Option<[i32; 3]>> {
         }))
 }
 
+fn arm_drag_reader(reader: &BufReader<UnixStream>) -> std::io::Result<()> {
+    // Windows keeps SO_RCVTIMEO on the actual receiving handle. The client
+    // refreshes every two seconds even while waiting with the button held.
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(6)))
+}
+
 pub(crate) fn serve(
     wm: &Arc<Mutex<WindowManager>>,
-    reader: &mut impl BufRead,
+    reader: &mut BufReader<UnixStream>,
     stream: &mut UnixStream,
     hwnd: isize,
     side: u8,
@@ -379,38 +595,91 @@ pub(crate) fn serve(
             && manager.workspace_pan.is_none()
             && DRAGGED.load(Ordering::Acquire) == 0
     };
+    // Grip zero is a read-only hit-test from #HotIf, before Windows has
+    // activated the target. Fail open promptly when the manager is busy.
+    if side == 0 {
+        let allowed = wm.try_lock_for(Duration::from_millis(4)).is_some_and(|m| {
+            ready(&m)
+                && m.focused_workspace()
+                    .is_ok_and(|ws| can_grab_border(ws, hwnd))
+                && !crate::native_fullscreen::active(hwnd)
+        });
+        stream.write_all(if allowed { b"1" } else { b"0" })?;
+        return Ok(());
+    }
+    let Some(side) = column_grip(side) else {
+        stream.write_all(b"0")?;
+        return Ok(());
+    };
     let start = |manager: &WindowManager| {
         let ws = manager.focused_workspace().ok()?;
-        if !ready(manager)
-            || manager.virtual_desktop_id.as_ref().is_some_and(|active| {
-                crate::current_virtual_desktop().is_some_and(|desktop| desktop != *active)
-            })
-            || WindowsApi::foreground_window().ok() != Some(hwnd)
-            || WindowsApi::is_zoomed(hwnd)
+        if manager.virtual_desktop_id.as_ref().is_some_and(|active| {
+            crate::current_virtual_desktop().is_some_and(|desktop| desktop != *active)
+        }) || WindowsApi::is_zoomed(hwnd)
             || crate::native_fullscreen::active(hwnd)
         {
             return None;
         }
-        let drag = ColumnDrag::new(ws, ws.container_idx_for_window(hwnd)?, side)?;
+        let drag = Drag::new(ws, hwnd, side)?;
+        let limits = if let Drag::Column(d) = &drag {
+            Some((
+                d.column_windows(ws)?,
+                d.origin.viewport().width - resize_room(ws)?,
+            ))
+        } else {
+            None
+        };
         Some((
-            drag.column_windows(ws)?,
-            drag.origin.viewport().width - resize_room(ws)?,
+            limits,
             drag,
             manager.focused_monitor_idx(),
             manager.focused_workspace_idx().ok()?,
             GENERATION.load(Ordering::SeqCst),
         ))
     };
-    let Some((windows, padding, mut drag, monitor, workspace, mut generation)) = wm
-        .try_lock_for(Duration::from_millis(80))
-        .and_then(|m| start(&m))
-    else {
+    // Activation can be visible to GetForegroundWindow before FocusChange
+    // has moved the strip. Never take a snapshot half way through that move.
+    // Sleep outside the manager lock so focus and animation can both finish.
+    let deadline = Instant::now() + Duration::from_millis(220);
+    let initial = loop {
+        let Some(m) = wm.try_lock_for(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(80)),
+        ) else {
+            break None;
+        };
+        if !ready(&m) || WindowsApi::foreground_window().ok() != Some(hwnd) {
+            break None;
+        }
+        let Ok(ws) = m.focused_workspace() else {
+            break None;
+        };
+        if !can_grab_border(ws, hwnd) {
+            break None;
+        }
+        if focus_landed(ws, hwnd) {
+            break start(&m);
+        }
+        drop(m);
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(RETRY_AFTER);
+    };
+    let Some((limits, mut drag, monitor, workspace, mut generation)) = initial else {
         stream.write_all(b"0")?;
         return Ok(());
     };
-    drag.query_limits(&windows, padding);
-    stream.set_read_timeout(Some(Duration::from_secs(6)))?;
-    let valid = |manager: &WindowManager, drag: &ColumnDrag, generation| {
+    if let (Drag::Column(d), Some((windows, padding))) = (&mut drag, limits) {
+        d.query_limits(&windows, padding);
+    }
+    if let Drag::Float { minimum, start, .. } = &mut drag {
+        let (w, h) = WindowsApi::minimum_visible_size(hwnd, 24).unwrap_or(*minimum);
+        *minimum = (w.min(start.right), h.min(start.bottom));
+    }
+    arm_drag_reader(reader)?;
+    let valid = |manager: &WindowManager, drag: &Drag, generation| {
         ready(manager)
             && GENERATION.load(Ordering::SeqCst) == generation
             && manager.focused_monitor_idx() == monitor
@@ -442,7 +711,7 @@ pub(crate) fn serve(
             {
                 break;
             }
-            let changed = drag.step(manager.focused_workspace_mut()?, dx, dy);
+            let changed = drag.step(&mut manager, dx, dy)?;
             if !changed && !retry {
                 if phase == 1 {
                     break;
@@ -458,18 +727,10 @@ pub(crate) fn serve(
             if phase == 1 {
                 break;
             }
-            let offset = manager.work_area_offset;
-            let _frame = Snapping::new(true);
-            let (layout, submitted) = native_frame::with_column_frame(|| {
-                manager
-                    .focused_monitor_mut()
-                    .ok_or_else(|| eyre::eyre!("missing resize monitor"))?
-                    .update_focused_workspace(offset)
-            });
-            layout?;
+            let submitted = drag.render(&mut manager, hwnd, false)?;
             retry = !submitted;
             if submitted {
-                if drag.width.held.is_some() {
+                if matches!(&drag, Drag::Column(d) if d.width.held.is_some()) {
                     highlight.get_or_insert_with(|| {
                         crate::border_manager::SnapBorder::show(hwnd, generation)
                     });
@@ -486,20 +747,14 @@ pub(crate) fn serve(
         let mut manager = wm.lock();
         if valid(&manager, &drag, generation) {
             if cancel {
-                manager.focused_workspace_mut()?.scrolling = Some(drag.origin.clone());
+                drag.cancel(manager.focused_workspace_mut()?);
             }
             let _verify = crate::windows_api::chromium::AfterResize(hwnd);
             // The last pointer sample was applied above. Never re-measure
             // a previous HWND position or run another snap at button-up.
             let until = Instant::now() + Duration::from_millis(48);
             loop {
-                let (layout, submitted) = {
-                    let _final = Snapping::new(false);
-                    native_frame::with_column_frame(|| {
-                        manager.update_focused_workspace(false, false)
-                    })
-                };
-                layout?;
+                let submitted = drag.render(&mut manager, hwnd, true)?;
                 if submitted || Instant::now() >= until {
                     break;
                 }
@@ -513,16 +768,19 @@ pub(crate) fn serve(
                     return result;
                 }
             }
-            schedule_settle(Release {
-                generation,
-                monitor,
-                workspace,
-                column: if cancel {
-                    None
-                } else {
-                    Landing::new(&drag, hwnd, manager.focused_workspace()?)
-                },
-            });
+            if !matches!(&drag, Drag::Float { .. }) {
+                schedule_settle(Release {
+                    generation,
+                    monitor,
+                    workspace,
+                    column: match &drag {
+                        Drag::Column(d) if !cancel => {
+                            Landing::new(d, hwnd, manager.focused_workspace()?)
+                        }
+                        _ => None,
+                    },
+                });
+            }
             crate::border_manager::send_notification(None);
             crate::notify_subscribers(
                 crate::Notification {
@@ -598,6 +856,214 @@ mod tests {
         assert_eq!(b.left + b.right + 14, c.left);
         assert!(a.left <= 11 && c.left + c.right >= 3109, "{rects:?}");
         rects
+    }
+
+    #[test]
+    fn solo_fill_keeps_the_last_drag_across_close_and_reopen() {
+        for grip in [1, 2, 10, 11] {
+            let mut ws = three(1, false);
+            let side = column_grip(grip).unwrap();
+            let mut drag = ColumnDrag::new(&ws, 1, side).unwrap();
+            assert!(drag.step(&mut ws, 180, 0));
+            let resized = frame(&mut ws)[1].right;
+            ws.remove_window(1).unwrap();
+            ws.remove_window(3).unwrap();
+            let only = ws.layout_scrolling(&AREA, 4);
+            assert_eq!(only[0].rect.left, AREA.left + 4);
+            assert_eq!(only[0].rect.right, AREA.right - 8);
+            let mut solo = ColumnDrag::new(&ws, 0, side).unwrap();
+            assert!(!solo.step(&mut ws, -300, 0));
+            ws.new_container_for_window(Window::from(4));
+            assert_eq!(ws.layout_scrolling(&AREA, 4)[0].rect.right - 6, resized);
+        }
+    }
+
+    #[test]
+    fn frame_and_alt_grips_follow_the_same_focused_column() {
+        for grip in [10, 11] {
+            let side = column_grip(grip).unwrap();
+            assert_eq!(column_grip(side), Some(side));
+            let mut ws = three(1, grip == 11);
+            let idx = if grip == 11 { 0 } else { 2 };
+            let hwnd = (idx + 1) as isize;
+            // Partially visible during pickup. The press must not change
+            // the selected tile or capture the pre-focus viewport.
+            let space = ws.scrolling.as_mut().unwrap();
+            space.pan_within_view(if grip == 11 { 700. } else { -700. });
+            let before = frame(&mut ws);
+            assert!(can_grab_border(&ws, hwnd));
+            assert!(!focus_landed(&ws, hwnd));
+            assert_eq!(ws.focused_container_idx(), 1);
+            ws.focus_container_by_window(hwnd).unwrap();
+            let settled = frame(&mut ws);
+            assert!(focus_landed(&ws, hwnd));
+            assert_ne!(before[idx].left, settled[idx].left);
+            let mut alt = ws.clone();
+            let mut a = ColumnDrag::new(&alt, idx, side).unwrap();
+            let mut b = ColumnDrag::new(&ws, idx, column_grip(grip).unwrap()).unwrap();
+            assert!(b.inner);
+            let sign = if grip == 11 { 1 } else { -1 };
+            for x in [0, 1, 90, 519, 560, 519, 45, -141, -5, 0, 9, 9] {
+                a.step(&mut alt, x * sign, 0);
+                b.step(&mut ws, x * sign, 41);
+                let live = frame(&mut ws);
+                assert_eq!(live, frame(&mut alt));
+                if grip == 11 {
+                    assert_eq!(live[idx].left, settled[idx].left);
+                } else {
+                    assert_eq!(
+                        live[idx].left + live[idx].right,
+                        settled[idx].left + settled[idx].right
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn border_probe_rejects_unmanaged_windows_and_unrelated_grips() {
+        let mut ws = three(1, false);
+        assert!(can_grab_border(&ws, 1));
+        assert!(!can_grab_border(&ws, 42));
+        ws.maximized_window = Some(Window::from(1));
+        assert!(!can_grab_border(&ws, 1));
+        ws.maximized_window = None;
+        ws.layout = Layout::Default(DefaultLayout::VerticalStack);
+        assert!(can_grab_border(&ws, 1));
+        for value in 1..=8 {
+            assert_eq!(column_grip(value + 9), Some(value));
+            assert_eq!(column_grip(value), Some(value));
+        }
+        for value in [0, 9, 18, 255] {
+            assert!(column_grip(value).is_none());
+        }
+    }
+
+    #[test]
+    fn stationary_grips_preserve_opposite_edges_and_respect_minimums() {
+        let origin = Rect {
+            left: -1190,
+            top: 200,
+            right: 930,
+            bottom: 570,
+        };
+        for (i, (x, y)) in [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (-1, -1),
+            (1, -1),
+            (0, 1),
+            (-1, 1),
+            (1, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let side = i as u8 + 1;
+            for (dx, dy) in [
+                (1, 1),
+                (42, -71),
+                (-92, 14),
+                (2200, 2400),
+                (-1300, -700),
+                (0, 0),
+            ] {
+                let r = dragged_rect(origin, side, dx, dy, (360, 200));
+                assert_eq!(r.right, (930 + dx * x).max(360));
+                assert_eq!(r.bottom, (570 + dy * y).max(200));
+                if x == -1 {
+                    assert_eq!(r.left + r.right, origin.left + origin.right);
+                } else {
+                    assert_eq!(r.left, origin.left);
+                }
+                if y == -1 {
+                    assert_eq!(r.top + r.bottom, origin.top + origin.bottom);
+                } else {
+                    assert_eq!(r.top, origin.top);
+                }
+                assert_eq!(
+                    r,
+                    dragged_rect(origin, column_grip(side + 9).unwrap(), dx, dy, (360, 200))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_column_edges_and_corners_keep_their_axes_on_reversal_and_escape() {
+        for grip in 1..=8 {
+            let mut ws = three(0, false);
+            let id = ws.containers()[0].id.clone();
+            let space = ws.scrolling.as_mut().unwrap();
+            space.consume_right();
+            let original = space.layout();
+            let h = space.tile_height(&id).unwrap();
+            let w = space.column_width(&id).unwrap();
+            let mut drag = ColumnDrag::new(&ws, 0, grip).unwrap();
+            for (dx, dy) in [(33, 21), (-11, -41), (0, 0), (0, 12), (17, 0)] {
+                drag.step(&mut ws, dx, dy);
+                let space = ws.scrolling.as_ref().unwrap();
+                let dw = match grip % 3 {
+                    1 => -dx,
+                    2 => dx,
+                    _ => 0,
+                };
+                let dh = match grip / 3 {
+                    1 => -dy,
+                    2 => dy,
+                    _ => 0,
+                };
+                assert!((space.column_width(&id).unwrap() - w - f64::from(dw)).abs() <= 1.0);
+                assert!((space.tile_height(&id).unwrap() - h - f64::from(dh)).abs() <= 1.0);
+            }
+            Drag::Column(Box::new(drag)).cancel(&mut ws);
+            assert_eq!(ws.scrolling.as_ref().unwrap().layout(), original);
+        }
+    }
+
+    #[test]
+    fn split_grips_reject_reordered_or_replaced_layouts_and_restore_dimensions() {
+        for layout in [
+            DefaultLayout::VerticalStack,
+            DefaultLayout::BSP,
+            DefaultLayout::RightMainVerticalStack,
+        ] {
+            let mut ws = three(1, false);
+            ws.layout = Layout::Default(layout);
+            ws.scrolling = None;
+            ws.latest_layout = vec![AREA; 3];
+            ws.resize_dimensions = vec![None; 3];
+            for side in 1..=8 {
+                let mut drag = Drag::new(&ws, 2, side).unwrap();
+                assert!(drag.matches(&ws, 2));
+                ws.containers_mut().swap(0, 2);
+                assert!(!drag.matches(&ws, 2));
+                ws.containers_mut().swap(0, 2);
+                ws.layout = Layout::Default(DefaultLayout::Scrolling);
+                assert!(!drag.matches(&ws, 2));
+                ws.layout = Layout::Default(layout);
+                ws.resize_dimensions[1] = Some(AREA);
+                ws.latest_layout[0].left += 70;
+                drag.cancel(&mut ws);
+                assert_eq!(ws.resize_dimensions, vec![None; 3]);
+                assert_eq!(ws.latest_layout, vec![AREA; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn drag_waits_for_the_two_second_heartbeat_on_the_reader() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let reader = BufReader::new(server.try_clone().unwrap());
+        arm_drag_reader(&reader).unwrap();
+        assert_eq!(
+            reader.get_ref().read_timeout().unwrap(),
+            Some(Duration::from_secs(6))
+        );
     }
 
     #[test]

@@ -157,7 +157,12 @@ internal static class TouchpadPan
 
 internal sealed class InputWindow : NativeWindow, IDisposable
 {
-    private const int Input = 0xff, DeviceChange = 0xfe, Close = 0x10;
+    private const int Input = 0xff, DeviceChange = 0xfe, Close = 0x10, SessionChange = 0x2b1;
+    [DllImport("wtsapi32.dll")]
+    private static extern bool WTSRegisterSessionNotification(IntPtr window, uint flags);
+    [DllImport("wtsapi32.dll")]
+    private static extern bool WTSUnRegisterSessionNotification(IntPtr window);
+    private readonly bool sessionNotifications;
     private const int BufferSize = 64 * 1024;
     private const uint HeaderSize = 24; // The executable targets x64.
     private readonly IntPtr buffer = Marshal.AllocHGlobal(BufferSize);
@@ -165,7 +170,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
     private readonly PanStream stream = new PanStream();
     private readonly TouchpadGesture gesture;
     private readonly Stopwatch time = Stopwatch.StartNew();
-    private readonly System.Windows.Forms.Timer timeout = new System.Windows.Forms.Timer { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer { Interval = 1000 };
     private readonly string statusPath;
     private readonly bool probe;
     private IntPtr activeDevice;
@@ -177,13 +182,13 @@ internal sealed class InputWindow : NativeWindow, IDisposable
         this.statusPath = statusPath;
         this.probe = probe;
         gesture = new TouchpadGesture(Emit);
-        timeout.Tick += delegate
+        watch.Tick += delegate
         {
-            if (time.Elapsed.TotalMilliseconds - lastGestureFrame < 1800)
-                return;
-            timeout.Stop();
-            gesture.Reset();
-            activeDevice = IntPtr.Zero;
+            double now = time.Elapsed.TotalMilliseconds;
+            // Some devices stop sending reports entirely while the fingers rest.
+            // Only expire an unconfirmed contact, never a recognized drag.
+            if (!gesture.MaintainHold(now) && now - lastGestureFrame >= 1800)
+                ResetGesture();
         };
         try
         {
@@ -193,6 +198,7 @@ internal sealed class InputWindow : NativeWindow, IDisposable
                 Flags = 0x100 | 0x2000, Window = Handle } };
             if (!TouchpadPan.RegisterRawInputDevices(registration, 1, (uint)Marshal.SizeOf(registration[0])))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+            sessionNotifications = WTSRegisterSessionNotification(Handle, 0); // this session only
             EnumeratePads();
             if (probe) SaveStatus();
             if (probe)
@@ -229,6 +235,13 @@ internal sealed class InputWindow : NativeWindow, IDisposable
             devices[handle] = PrecisionPad.TryOpen(handle);
     }
 
+    private void ResetGesture()
+    {
+        watch.Stop();
+        gesture.Reset();
+        activeDevice = IntPtr.Zero;
+    }
+
     protected override void WndProc(ref Message message)
     {
         try
@@ -242,12 +255,17 @@ internal sealed class InputWindow : NativeWindow, IDisposable
                     old.Dispose();
                 devices.Remove(message.LParam);
                 if (message.LParam == activeDevice)
-                {
-                    gesture.Reset();
-                    activeDevice = IntPtr.Zero;
-                }
+                    ResetGesture();
                 if (message.WParam.ToInt64() == 1)
                     AddDevice(message.LParam);
+            }
+            else if (message.Msg == SessionChange)
+            {
+                // A disconnect, logoff or lock can swallow the final fingers-up report.
+                switch (message.WParam.ToInt32())
+                {
+                    case 2: case 4: case 6: case 7: ResetGesture(); break;
+                }
             }
             else if (message.Msg == Close)
                 Application.ExitThread();
@@ -287,12 +305,12 @@ internal sealed class InputWindow : NativeWindow, IDisposable
                 gestureFrames++;
                 activeDevice = device;
                 lastGestureFrame = time.Elapsed.TotalMilliseconds;
-                if (!timeout.Enabled)
-                    timeout.Start();
+                if (!watch.Enabled)
+                    watch.Start();
             }
             else
             {
-                timeout.Stop();
+                watch.Stop();
                 activeDevice = IntPtr.Zero;
             }
             gesture.Update(frame, time.Elapsed.TotalMilliseconds);
@@ -301,6 +319,11 @@ internal sealed class InputWindow : NativeWindow, IDisposable
 
     private void Emit(string message)
     {
+        if (message == PanStream.Hold)
+        {
+            if (!probe) stream.Write(message);
+            return;
+        }
         if (message == PanStream.Begin) horizontal++;
         else if (message == PanStream.End) ended++;
         else if (message == PanStream.Cancel) cancelled++;
@@ -325,7 +348,8 @@ internal sealed class InputWindow : NativeWindow, IDisposable
 
     public void Dispose()
     {
-        timeout.Dispose();
+        if (sessionNotifications) WTSUnRegisterSessionNotification(Handle);
+        watch.Dispose();
         gesture.Reset();
         stream.Dispose();
         foreach (var pad in devices.Values)
@@ -532,11 +556,24 @@ internal sealed class TouchpadGesture
     private Phase phase;
     private ContactFrame start, previous;
     private ushort lastScanTime;
-    private double lastWallTime, elapsed;
+    private double lastWallTime, elapsed, lastPacket;
 
     public TouchpadGesture(Action<string> emit) { this.emit = emit; }
 
     private bool Tracking { get { return phase == Phase.Horizontal || phase == Phase.Vertical; } }
+
+    // No cumulative deadline. A pulse keeps only the current stream alive and
+    // leaves the position, input timestamps and release velocity untouched.
+    public bool MaintainHold(double milliseconds)
+    {
+        if (!Tracking) return false;
+        if (milliseconds - lastPacket >= 5000)
+        {
+            emit(PanStream.Hold);
+            lastPacket = milliseconds;
+        }
+        return true;
+    }
 
     public void Update(ContactFrame sample, double milliseconds)
     {
@@ -569,7 +606,10 @@ internal sealed class TouchpadGesture
         // Scan Time advances in tenths of a millisecond and wraps at 16 bits.
         double previousTime = elapsed;
         int ticks = unchecked((ushort)(sample.ScanTime - lastScanTime));
-        elapsed += ticks > 0 && ticks <= 2500 ? ticks / 10.0 : Math.Max(0, milliseconds - lastWallTime);
+        // A long silent hold can wrap the device clock back to a plausible
+        // short interval. Do not carry pre-hold momentum across that gap.
+        double wallDelta = Math.Max(0, milliseconds - lastWallTime);
+        elapsed += ticks > 0 && ticks <= 2500 && wallDelta <= 250 ? ticks / 10.0 : wallDelta;
         lastScanTime = sample.ScanTime;
         lastWallTime = milliseconds;
         if (phase == Phase.Undecided)
@@ -590,6 +630,7 @@ internal sealed class TouchpadGesture
             if ((previous.Y - start.Y) * (sample.Y - start.Y) < 0) previous.Y = start.Y;
             emit(PanStream.Begin);
             emit(PanStream.Move(0, 0, previousTime, null));
+            lastPacket = milliseconds;
         }
         double dx = phase == Phase.Horizontal ? sample.X - previous.X : 0;
         double dy = phase == Phase.Vertical ? sample.Y - previous.Y : 0;
@@ -597,6 +638,7 @@ internal sealed class TouchpadGesture
         {
             double? pressure = sample.PressureSamples == sample.Count ? (double?)sample.Pressure : null;
             emit(PanStream.Move(dx, dy, elapsed, pressure));
+            lastPacket = milliseconds;
         }
         previous = sample;
     }
@@ -610,6 +652,7 @@ internal sealed class TouchpadGesture
 
 internal sealed class PanStream : IDisposable
 {
+    internal const string Hold = ""; // Write appends LF. No synthetic Move.
     internal const string Begin = "{\"type\":\"PanGesture\",\"content\":\"Begin\"}";
     internal const string End = "{\"type\":\"PanGesture\",\"content\":\"End\"}";
     internal const string Cancel = "{\"type\":\"PanGesture\",\"content\":\"Cancel\"}";
@@ -753,6 +796,35 @@ internal static class SystemTest
             output[4] == PanStream.Move(-x * 0.02, -y * 0.02, 50, null) && output[5] == PanStream.End;
     }
 
+    private static bool HoldAndResume(bool vertical, bool reportsWhileStill)
+    {
+        var output = new List<string>();
+        var g = new TouchpadGesture(output.Add);
+        double x = vertical ? 0 : 1;
+        double y = vertical ? -1 : 0;
+        g.Update(Frame(3, 0, 0, 7), 0);
+        if (g.MaintainHold(10)) return false;
+        g.Update(Frame(3, x, y, 7), 20);
+        if (output.Count != 3 || output[0] != PanStream.Begin) return false;
+        for (int i = 1; i <= 300; i++)
+        {
+            int now = 20 + 1000 * i;
+            if (reportsWhileStill) g.Update(Frame(3, x, y, 7), now);
+            if (!g.MaintainHold(now)) return false;
+        }
+        if (output.Count != 63 || output.GetRange(3, 60).Exists(s => s != PanStream.Hold)) return false;
+        var resumed = Frame(3, x * 1.25, y * 1.25, 7);
+        resumed.ScanTime = 100; // wrapped clock after a long pause
+        g.Update(resumed, 300030);
+        if (output[63] != PanStream.Move(x * 0.25, y * 0.25, 300030, null)) return false;
+        g.Update(Frame(0, 0, 0, 0), 300035);
+        if (output.Count != 65 || output[64] != PanStream.End || g.MaintainHold(310000)) return false;
+        g.Update(Frame(3, 0, 0, 7), 320000);
+        g.Update(Frame(3, x, y, 7), 320020);
+        g.Reset();
+        return !g.MaintainHold(330000) && output[output.Count - 1] == PanStream.Cancel;
+    }
+
     public static int Run()
     {
         var output = new List<string>();
@@ -800,6 +872,8 @@ internal static class SystemTest
         g.Update(Frame(0, 0, 0, 0), 220);
         bool extraFingerCancels = output.Count == 4 && output[3] == PanStream.Cancel;
         return GestureStart(-1, 0) && GestureStart(1, 0) && GestureStart(0, -1) && GestureStart(0, 1) &&
+            HoldAndResume(true, true) && HoldAndResume(true, false) &&
+            HoldAndResume(false, true) && HoldAndResume(false, false) &&
             horizontal && vertical && cancelled && fourFingerIgnored && extraFingerCancels ? 0 : 1;
     }
 }

@@ -36,6 +36,7 @@ pub mod windows_callbacks;
 pub mod winevent;
 pub mod winevent_listener;
 pub mod workspace;
+mod workspace_minimize;
 mod workspace_pan;
 
 use lazy_static::lazy_static;

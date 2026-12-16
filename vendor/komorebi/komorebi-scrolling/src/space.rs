@@ -564,7 +564,9 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
             column.id = tiles.remove(0);
             column.rest = tiles;
             column.last_tile = next;
-
+            if self.fills_single_tile() {
+                self.reveal(None);
+            }
             return true;
         }
 
@@ -575,6 +577,14 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
 
         if self.columns.is_empty() {
             self.reset_view();
+            return true;
+        }
+
+        if self.fills_single_tile() {
+            // Removing a column to the left normally keeps the active X. The
+            // surviving tile now spans the viewport, even if it was offscreen.
+            self.reset_view();
+            self.reveal(None);
             return true;
         }
 
@@ -1652,13 +1662,22 @@ impl<K: Clone + Eq> ScrollingSpace<K> {
         }
     }
 
+    /// A split column still has multiple tiles. Only a lone tile gets the
+    /// temporary width, so column records and restart data keep the user choice.
+    #[must_use]
+    pub fn fills_single_tile(&self) -> bool {
+        self.options.fill_single_tile
+            && self.columns.len() == 1
+            && self.columns[0].tile_count() == 1
+    }
+
     /// How wide a column is, in pixels.
     fn width_of(&self, column: &Column<K>) -> f64 {
         if column.fullscreen {
             return f64::from(self.viewport.width).max(1.0);
         }
 
-        let mut width = if column.full_width {
+        let mut width = if column.full_width || self.fills_single_tile() {
             self.resolve(ColumnWidth::Proportion(1.0))
         } else {
             self.resolve(column.width.unwrap_or(self.options.default_width))

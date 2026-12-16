@@ -1117,6 +1117,10 @@ impl WindowsApi {
     /// Query a foreign window once before interactive sizing, outside the WM
     /// lock. MINMAXINFO uses outer bounds, while the strip uses painted bounds.
     pub(crate) fn minimum_visible_width(id: isize, timeout_ms: u32) -> Option<i32> {
+        Some(Self::minimum_visible_size(id, timeout_ms)?.0)
+    }
+
+    pub(crate) fn minimum_visible_size(id: isize, timeout_ms: u32) -> Option<(i32, i32)> {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, MINMAXINFO, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK,
             SM_CYMINTRACK, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW,
@@ -1149,9 +1153,10 @@ impl WindowsApi {
                 return None;
             }
         }
-        let shadow = Self::shadow_rect(hwnd).ok()?.right;
-        let width = limits.ptMinTrackSize.x.checked_sub(shadow)?;
-        (shadow >= 0 && width > 0).then_some(width)
+        let shadow = Self::shadow_rect(hwnd).ok()?;
+        let width = limits.ptMinTrackSize.x.checked_sub(shadow.right)?;
+        let height = limits.ptMinTrackSize.y.checked_sub(shadow.bottom)?;
+        (shadow.right >= 0 && width > 0).then_some((width, height.max(1)))
     }
 
     /// shadow_rect computes the offset of the shadow position of the window to

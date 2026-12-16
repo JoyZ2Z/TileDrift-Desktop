@@ -108,6 +108,8 @@ pub enum SocketMessage {
     ForceFocus,
     Close,
     Minimize,
+    /// Toggle ordinary windows on the current workspace as a group.
+    ToggleWorkspaceMinimize,
     Promote,
     PromoteSwap,
     PromoteFocus,
@@ -399,6 +401,8 @@ pub enum WindowKind {
 pub enum StateQuery {
     FocusedMonitorIndex,
     FocusedWorkspaceIndex,
+    /// A single coherent scope for an uninterrupted minimize/restore pair.
+    MinimizeContext,
     FocusedContainerIndex,
     FocusedWindowIndex,
     FocusedWorkspaceName,

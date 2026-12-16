@@ -4,6 +4,7 @@
 use super::{Rect, SetWindowPosition, WindowsApi};
 use crate::WindowManager;
 use crate::styles::{ExtendedWindowStyle as Ex, WindowStyle as Style};
+use crate::workspace::Workspace;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -189,6 +190,20 @@ fn owned_float_surface(style: Style, ex: Ex) -> bool {
     !style.contains(Style::CHILD) && !ex.contains(Ex::NOACTIVATE)
 }
 
+fn float_surface(h: isize, owner_allowed: impl FnOnce(isize) -> bool) -> bool {
+    let Ok(owner) = (unsafe { GetWindow(HWND(h as *mut _), GW_OWNER) }) else {
+        return true;
+    };
+    // A broad floating rule can admit an owned wizard as a managed float.
+    let window = crate::Window::from(h);
+    owner_allowed(owner.0 as isize)
+        && matches!((window.style(), window.ex_style()), (Ok(s), Ok(ex)) if owned_float_surface(s, ex))
+}
+
+fn shows_floats(ws: &Workspace, fullscreen: bool) -> bool {
+    !fullscreen && ws.maximized_window.is_none() && ws.monocle_container.is_none()
+}
+
 fn visible_popup(h: isize, foreground: Option<isize>) -> bool {
     if !visible(h) {
         return false;
@@ -251,16 +266,55 @@ impl FloatLayer {
         self.popups.remove(&hwnd).is_some()
     }
 
-    fn sync(&mut self, wanted: &[isize]) {
-        self.owned.retain(|&h| {
-            if !wanted.contains(&h) {
-                return !release(h);
-            }
-            marked(h)
+    // Both workspaces are on screen during a slide. Add only participating
+    // floats, leaving the source floats and its popups alone until commit/cancel.
+    pub(crate) fn prepare_workspace(
+        &mut self,
+        ws: &Workspace,
+        fullscreen: bool,
+        participates: impl Fn(isize) -> bool,
+    ) {
+        if !shows_floats(ws, fullscreen) {
+            return;
+        }
+        self.promote(
+            ws.floating_windows().iter().map(|w| w.hwnd).filter(|&h| {
+                participates(h) && float_surface(h, |owner| ws.contains_window(owner))
+            }),
+        );
+    }
+
+    // Slow clients left out of the slide and direct workspace changes still
+    // need the band before Workspace::restore focuses the selected tile.
+    pub(crate) fn prepare_restore(&mut self, monitor: &crate::monitor::Monitor) {
+        let Some(ws) = monitor.focused_workspace() else {
+            return;
+        };
+        if cfg!(test) || ws.floating_windows().is_empty() {
+            return;
+        }
+        // Recheck even a prepared float if the client changed its style while
+        // sliding. A still-pinned window is left in its current native order.
+        self.prepare_workspace(ws, ws.protected_surface(monitor.size), |h| {
+            WindowsApi::is_window_visible(h)
+                && !WindowsApi::is_iconic(h)
+                && (crate::HIDDEN_HWNDS.lock().contains(&h)
+                    || WindowsApi::is_window_cloaked(h).is_ok_and(|cloaked| !cloaked))
         });
+    }
+
+    fn sync(&mut self, wanted: &[isize]) {
+        self.owned.retain(|&h| wanted.contains(&h) || !release(h));
         // Apply new floats first so a new popup enters above the floats.
-        // Subsequent syncs observe existing topmost windows without reordering.
-        for &h in wanted {
+        self.promote(wanted.iter().copied());
+    }
+
+    fn promote(&mut self, wanted: impl IntoIterator<Item = isize>) {
+        for h in wanted {
+            // A reused handle must pass the same ownership check on both paths.
+            if self.owned.contains(&h) && !marked(h) {
+                self.owned.remove(&h);
+            }
             let Ok(style) = WindowsApi::gwl_ex_style(h) else {
                 continue;
             };
@@ -303,17 +357,13 @@ impl WindowManager {
     }
 
     fn visible_float(&self, h: isize) -> bool {
-        if !visible(h) {
-            return false;
-        }
-        let Ok(owner) = (unsafe { GetWindow(HWND(h as *mut _), GW_OWNER) }) else {
-            return true;
-        };
-        // A broad floating rule can admit an owned wizard as a managed
-        // float. It will never reach the unmanaged popup handler.
-        let window = crate::Window::from(h);
-        self.active_owner(owner.0 as isize)
-            && matches!((window.style(), window.ex_style()), (Ok(s), Ok(ex)) if owned_float_surface(s, ex))
+        // A deferred native slide owns the reveal. A sync between staging
+        // and the first visible frame must not undo the prepared layer.
+        (visible(h)
+            || (self.float_layer.owned.contains(&h)
+                && crate::animation::transition::is_entering(h)
+                && !WindowsApi::is_iconic(h)))
+            && float_surface(h, |owner| self.active_owner(owner))
     }
 
     pub(crate) fn sync_float_layer(&mut self) {
@@ -321,6 +371,12 @@ impl WindowManager {
     }
 
     pub(crate) fn sync_float_layer_with_popup(&mut self, observed: Option<isize>) {
+        if !self.pan_active || self.is_paused {
+            self.sync_settled_float_layer(observed);
+        }
+    }
+
+    pub(crate) fn sync_settled_float_layer(&mut self, observed: Option<isize>) {
         if cfg!(test) {
             return;
         }
@@ -328,7 +384,7 @@ impl WindowManager {
             self.float_layer.clear();
             return;
         }
-        if self.workspace_pan.is_some() || self.pan_active {
+        if self.workspace_pan.is_some() {
             return;
         }
 
@@ -357,10 +413,11 @@ impl WindowManager {
                             && r.left + r.right >= monitor.size.left + monitor.size.right
                             && r.top + r.bottom >= monitor.size.top + monitor.size.bottom
                     });
-                covering || crate::native_fullscreen::covers(fg, monitor.size)
+                // The old foreground may still be reported just after it was cloaked.
+                (covering || crate::native_fullscreen::covers(fg, monitor.size))
+                    && !crate::HIDDEN_HWNDS.lock().contains(&fg)
             });
-            let show_layer =
-                !fullscreen && ws.maximized_window.is_none() && ws.monocle_container.is_none();
+            let show_layer = shows_floats(ws, fullscreen);
             desktops.push((desktop, show_layer));
             if !show_layer {
                 continue;
@@ -416,6 +473,106 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Exercise the real Z-order band without showing, activating or sending
+    // input to any window. The handles belong to the test thread only.
+    struct HiddenWindow(HWND);
+
+    impl HiddenWindow {
+        fn new() -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+            Self(unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    50,
+                    50,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        }
+        fn id(&self) -> isize {
+            self.0.0 as isize
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_focus_cannot_overtake_a_prepared_float_on_commit_or_cancel() {
+        use windows::Win32::UI::WindowsAndMessaging::HWND_TOP;
+        let windows = std::array::from_fn(|_| HiddenWindow::new());
+        let [source, tile, float, skipped, native] = windows.each_ref().map(HiddenWindow::id);
+        let mut ws = Workspace::default();
+        ws.new_container_for_window(crate::Window::from(tile));
+        ws.layer = crate::workspace::WorkspaceLayer::Tiling;
+        for h in [float, skipped, native] {
+            ws.floating_windows_mut().push_back(crate::Window::from(h));
+        }
+        let mut layer = FloatLayer::default();
+        assert!(position(native, true));
+        layer.sync(&[source]);
+        for _ in 0..8 {
+            layer.prepare_workspace(&ws, false, |h| h != skipped);
+            assert!(WindowsApi::is_topmost(source));
+            assert!(WindowsApi::is_topmost(float) && marked(float));
+            assert!(!WindowsApi::is_topmost(skipped));
+            assert!(!marked(native));
+            // Windows raises the selected tile within the ordinary band.
+            assert!(place_after(tile, HWND_TOP));
+            assert!(!WindowsApi::is_topmost(tile));
+            assert!(WindowsApi::is_topmost(float));
+            layer.sync(&[source]);
+            assert!(!WindowsApi::is_topmost(float) && !marked(float));
+            assert!(WindowsApi::is_topmost(source));
+        }
+        layer.prepare_workspace(&ws, false, |h| h != skipped);
+        // A client can reset its own styles between staging and focus.
+        assert!(position(float, false));
+        assert!(!WindowsApi::is_topmost(float));
+        layer.prepare_workspace(&ws, false, |h| h != skipped);
+        assert!(WindowsApi::is_topmost(float));
+        layer.sync(&[float, native]);
+        assert!(!WindowsApi::is_topmost(source));
+        assert!(WindowsApi::is_topmost(float) && marked(float));
+        layer.clear();
+        assert!(!WindowsApi::is_topmost(float));
+        assert!(WindowsApi::is_topmost(native) && !marked(native));
+        assert!(
+            windows
+                .iter()
+                .all(|w| !WindowsApi::is_window_visible(w.id()))
+        );
+    }
+
+    #[test]
+    fn protected_destinations_do_not_promote_floats() {
+        let mut ws = Workspace::default();
+        ws.floating_windows_mut()
+            .push_back(crate::Window::from(-81));
+        let mut layer = FloatLayer::default();
+        let reject = |_| panic!("must not stage a covered float");
+        layer.prepare_workspace(&ws, true, reject);
+        ws.monocle_container = Some(crate::container::Container::default());
+        layer.prepare_workspace(&ws, false, reject);
+        ws.monocle_container = None;
+        ws.maximized_window = Some(crate::Window::from(-82));
+        layer.prepare_workspace(&ws, false, reject);
+    }
+
     #[test]
     fn owned_wizard_keeps_its_layer_after_promotion() {
         let wizard = Style::POPUP | Style::CAPTION;

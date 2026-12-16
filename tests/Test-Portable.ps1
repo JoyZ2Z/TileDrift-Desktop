@@ -8,6 +8,9 @@ $bindings = Get-Content -Raw -LiteralPath "$Root/runtime/AltResize.ahk"
 if (!$bindings.Contains('$#SC029::PadChord("cycle", "SC029")') -or !$bindings.Contains('"content":"Cycle"')) {
     throw 'Scratchpad MRU binding missing from the staged script.'
 }
+foreach ($fragment in '$!+z::MinimizePair.press(true)', 'DeskQuery("MinimizeContext")', '"type":"ToggleWorkspaceMinimize"') {
+    if (!$bindings.Contains($fragment)) { throw "Staged minimize binding missing: $fragment" }
+}
 $bar = Get-Content -Raw -LiteralPath "$Root/profiles/yasb/widgets/Taskbar/Taskbar.qml"
 if (!$bar.Contains('if (inPad && collapsed)') -or $bar.Contains('@@RUNTIME@@')) {
     throw 'Unexpected staged Scratchpad widget.'

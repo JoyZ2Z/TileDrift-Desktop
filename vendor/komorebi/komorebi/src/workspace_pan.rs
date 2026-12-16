@@ -1,4 +1,4 @@
-//! Interactive workspace transitions on a single display using real HWNDs.
+//! Workspace transitions for gestures and commands on one display, using real HWNDs.
 
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use komorebi_scrolling::snap_pan;
 use parking_lot::Mutex;
 
 use crate::animation::native_frame::{self, PanLanding};
-use crate::animation::transition::{self, shifted};
+use crate::animation::transition::{self, SlideDirection, shifted};
 use crate::core::{CycleDirection, HidingBehaviour, Rect, SocketMessage};
 use crate::pan::ReleaseMotion;
 use crate::state::State;
@@ -35,6 +35,20 @@ pub(crate) fn position_changed() {
         && let Some((tx, _)) = POSITIONED.get()
     {
         let _ = tx.try_send(());
+    }
+}
+
+fn wait_for_positions(ready: impl Fn() -> bool) {
+    if !ready() {
+        let (_, rx) = POSITIONED.get_or_init(|| crossbeam_channel::bounded(1));
+        let deadline = std::time::Instant::now() + Duration::from_millis(12);
+        STAGING.store(true, std::sync::atomic::Ordering::Relaxed);
+        while std::time::Instant::now() < deadline && !ready() {
+            if rx.recv_deadline(deadline).is_err() {
+                break;
+            }
+        }
+        STAGING.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -93,7 +107,8 @@ pub(crate) struct WorkspacePan {
     clip: Rect,
     foreground: Option<isize>,
     top_bar: Option<isize>,
-    fullscreen_flags: usize,
+    route: usize,
+    command: Option<Box<SocketMessage>>,
     commit_only: bool,
     fullscreen: crate::native_fullscreen::Preview,
     motion: Motion,
@@ -154,9 +169,12 @@ impl BarProgress {
 
 impl WorkspacePan {
     fn bar_progress(&self, to: i32) -> Option<BarProgress> {
+        if self.route == 0xffff {
+            return None;
+        }
         Some(BarProgress {
             hwnd: self.top_bar?,
-            route: bar_route(self.source, self.motion.sign, self.fullscreen_flags),
+            route: self.route,
             height: self.motion.height,
             from: self.motion.offset(),
             to,
@@ -169,7 +187,7 @@ impl WorkspacePan {
 
     fn keep_bar_in_front(&self) {
         // The bar owns its fullscreen fade and Z order for the whole gesture.
-        if self.fullscreen_flags != 0 {
+        if self.route >> 16 != 0 {
             return;
         }
         let Some(bar) = self.top_bar else { return };
@@ -232,6 +250,42 @@ fn bar_route(source: usize, sign: i32, flags: usize) -> usize {
     (source * 2 + usize::from(sign < 0)) | (flags << 16)
 }
 
+fn adjacent(source: usize, sign: i32, count: usize) -> usize {
+    if sign < 0 {
+        (source + 1) % count
+    } else {
+        (source + count - 1) % count
+    }
+}
+
+fn command_direction(
+    source: usize,
+    target: usize,
+    message: &SocketMessage,
+) -> Option<SlideDirection> {
+    if source == target {
+        return None;
+    }
+    match message {
+        SocketMessage::CycleFocusWorkspace(direction)
+        | SocketMessage::CycleFocusEmptyWorkspace(direction) => {
+            Some(SlideDirection::for_cycle(*direction))
+        }
+        _ => SlideDirection::between(source, target),
+    }
+}
+
+// The bar's v1 preview predicts exactly one neighbour. A jump still sends
+// fullscreen opacity, but an out-of-range source prevents an incorrect pill,
+// icon strip and commit prediction. The real snapshot selects the target.
+fn slide_route(source: usize, target: usize, count: usize, sign: i32, flags: usize) -> usize {
+    if source < 32767 && adjacent(source, sign, count) == target {
+        bar_route(source, sign, flags)
+    } else {
+        0xffff | (flags << 16)
+    }
+}
+
 fn matches_top_appbar(frame: Rect, monitor: Rect, work_area: Rect) -> bool {
     work_area.top > monitor.top
         && (frame.top - monitor.top).abs() <= 2
@@ -240,26 +294,71 @@ fn matches_top_appbar(frame: Rect, monitor: Rect, work_area: Rect) -> bool {
         && (frame.right - work_area.right).abs() <= 2
 }
 
-fn find_top_yasb_bar(monitor: Rect, work_area: Rect) -> Option<isize> {
-    if work_area.top <= monitor.top {
+fn matches_bar_frame(frame: Rect, monitor: Rect, work_area: Rect, fullscreen: bool) -> bool {
+    matches_top_appbar(frame, monitor, work_area)
+        // Explorer can withdraw the work-area reservation while fullscreen.
+        // Only allow a shallow, full-width YASB surface on the same top edge.
+        || (fullscreen && work_area.top == monitor.top
+            && frame.top.abs_diff(monitor.top) <= 2
+            && frame.left.abs_diff(monitor.left) <= 2
+            && frame.right.abs_diff(monitor.right) <= 2
+            && (1..=monitor.bottom / 6).contains(&frame.bottom))
+}
+
+// YASB parks a transparent bar at HWND_BOTTOM during fullscreen. Looking at
+// only the first N windows can lose exactly the first frame of a departure.
+// Cache one validated handle. Enumerate only on a miss or after a bar restart.
+fn find_top_yasb_bar(monitor: Rect, work_area: Rect, fullscreen: bool) -> Option<isize> {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    static BAR: AtomicIsize = AtomicIsize::new(0);
+    struct Search {
+        monitor: Rect,
+        work_area: Rect,
+        fullscreen: bool,
+        result: Option<isize>,
+    }
+    impl Search {
+        fn matches(&self, hwnd: isize) -> bool {
+            let window = Window::from(hwnd);
+            hwnd != 0
+                && window.is_visible()
+                && WindowsApi::window_rect(hwnd).is_ok_and(|rect| {
+                    matches_bar_frame(rect, self.monitor, self.work_area, self.fullscreen)
+                })
+                && window.class().is_ok_and(|name| name != "YasbBackdrop")
+                && window
+                    .exe()
+                    .is_ok_and(|exe| exe.eq_ignore_ascii_case("yasb.exe"))
+        }
+    }
+    extern "system" fn visit(hwnd: HWND, data: LPARAM) -> windows_core::BOOL {
+        // SAFETY: EnumWindows calls back synchronously on the calling thread.
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let h = hwnd.0 as isize;
+        if search.matches(h) {
+            search.result = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    if !fullscreen && work_area.top <= monitor.top {
         return None;
     }
-    let mut hwnd = WindowsApi::top_window().ok()?;
-    for _ in 0..512 {
-        let window = Window::from(hwnd);
-        if window.is_visible()
-            && WindowsApi::window_rect(hwnd)
-                .is_ok_and(|rect| matches_top_appbar(rect, monitor, work_area))
-            && window.class().is_ok_and(|name| name != "YasbBackdrop")
-            && window
-                .exe()
-                .is_ok_and(|exe| exe.eq_ignore_ascii_case("yasb.exe"))
-        {
-            return Some(hwnd);
-        }
-        hwnd = WindowsApi::next_window(hwnd).ok()?;
+    let mut search = Search {
+        monitor,
+        work_area,
+        fullscreen,
+        result: None,
+    };
+    let cached = BAR.load(Ordering::Relaxed);
+    if search.matches(cached) {
+        return Some(cached);
     }
-    None
+    // Returning FALSE on a match also terminates EnumWindows with FALSE.
+    let _ = WindowsApi::enum_windows(Some(visit), std::ptr::from_mut(&mut search) as isize);
+    BAR.store(search.result.unwrap_or(0), Ordering::Relaxed);
+    search.result
 }
 
 fn intersects(rect: Rect, clip: Rect) -> bool {
@@ -348,33 +447,76 @@ impl WindowManager {
         dy: f64,
         first_t: Option<f64>,
     ) -> eyre::Result<()> {
-        self.abort_pan_for_workspace_switch();
         let Some(monitor) = self.focused_monitor() else {
             return Ok(());
         };
         let count = monitor.workspaces().len();
-        if count < 2
-            || WindowsApi::monitor_rects().len() != 1
-            || !matches!(*HIDING_BEHAVIOUR.lock(), HidingBehaviour::Cloak)
-            || !crate::animation::workspace_transitions_enabled()
-            || monitor.size.bottom <= 0
-        {
+        if count < 2 {
             return Ok(());
         }
-        let clip = monitor.size;
-        let top_bar = find_top_yasb_bar(clip, monitor.work_area_size);
         let source = monitor.focused_workspace_idx();
         let sign = if dy < 0.0 { -1 } else { 1 };
-        let target = if sign < 0 {
-            (source + 1) % count
-        } else {
-            (source + count - 1) % count
+        let target = adjacent(source, sign, count);
+        self.begin_workspace_slide(target, sign, first_t, None);
+        Ok(())
+    }
+
+    /// Commands know the destination up front. Stage the exact same HWNDs as
+    /// a swipe and settle from zero without manufacturing input or velocity.
+    /// True means the landing now owns the original command's notification.
+    pub(crate) fn switch_workspace_command(
+        &mut self,
+        target: usize,
+        message: &SocketMessage,
+    ) -> eyre::Result<bool> {
+        let source = self.focused_workspace_idx()?;
+        let direction = command_direction(source, target, message);
+        if let Some(direction) = direction
+            && !self.pan_active
+            && !self.switcher_active
+            && MANAGER.get().and_then(Weak::upgrade).is_some()
+        {
+            self.begin_workspace_slide(target, direction.outgoing_offset(1), None, Some(message));
+            if self.workspace_pan.is_some() {
+                self.settle_workspace_pan(true)?;
+                return Ok(true);
+            }
+        }
+        // Keep synchronous semantics for newly created workspaces, multiple
+        // displays, disabled animations, and commands outside the event loop.
+        self.focus_workspace_towards(target, direction, |_| {})?;
+        Ok(false)
+    }
+
+    fn begin_workspace_slide(
+        &mut self,
+        target: usize,
+        sign: i32,
+        first_t: Option<f64>,
+        command: Option<&SocketMessage>,
+    ) {
+        self.abort_pan_for_workspace_switch();
+        let Some(monitor) = self.monitors.focused() else {
+            return;
         };
+        let count = monitor.workspaces().len();
+        let source = monitor.focused_workspace_idx();
+        if count < 2
+            || source == target
+            || target >= count
+            || !crate::animation::workspace_transitions_enabled()
+            || !matches!(*HIDING_BEHAVIOUR.lock(), HidingBehaviour::Cloak)
+            || monitor.size.bottom <= 0
+            || WindowsApi::monitor_rects().len() != 1
+        {
+            return;
+        }
+        let clip = monitor.size;
         let (Some(leaving), Some(entering)) = (
             monitor.workspaces().get(source),
             monitor.workspaces().get(target),
         ) else {
-            return Ok(());
+            return;
         };
         // Preserve native fullscreen bounds, not a tile's stale pre-video origin.
         // Ordinary OS maximization still needs the no-move release path.
@@ -386,11 +528,23 @@ impl WindowManager {
                 .filter_map(|w| crate::native_fullscreen::covers(w.hwnd, clip).then_some(w.hwnd))
                 .collect(),
         );
-        let protected = [leaving, entering].iter().any(|ws| {
-            ws.maximized_window
-                .is_some_and(|w| !fullscreen.includes(w.hwnd))
-        });
-        // A keyboard transition is still the owner of these HWNDs until it finishes.
+        // Classify both workspaces before moving any HWND. A cloaked or slow
+        // fullscreen participant may be absent from the drawable preview.
+        let flags = |ws: &Workspace| {
+            usize::from(
+                ws.windows_on_show()
+                    .iter()
+                    .any(|w| fullscreen.includes(w.hwnd)),
+            )
+        };
+        let fullscreen_flags = flags(leaving) | (flags(entering) << 1);
+        // preview_windows already excludes ordinary maximized windows. A
+        // maximized neighbour must not suppress the other side's fullscreen slide.
+        let protected = fullscreen_flags == 0
+            && [leaving, entering]
+                .iter()
+                .any(|ws| ws.maximized_window.is_some());
+        // Internal focus-and-move operations can still own a native slide.
         if leaving
             .windows_on_show()
             .into_iter()
@@ -401,7 +555,7 @@ impl WindowManager {
                     || crate::live_resize::is_dragging(window.hwnd)
             })
         {
-            return Ok(());
+            return;
         }
         let (outgoing, incoming) = if protected {
             (Vec::new(), Vec::new())
@@ -411,20 +565,28 @@ impl WindowManager {
                 preview_windows(entering, clip, true, &fullscreen),
             )
         };
-        let fullscreen_flags = usize::from(outgoing.iter().any(|(h, _)| fullscreen.includes(*h)))
-            | (usize::from(incoming.iter().any(|(h, _)| fullscreen.includes(*h))) << 1);
+        let route = slide_route(source, target, count, sign, fullscreen_flags);
+        let top_bar = find_top_yasb_bar(clip, monitor.work_area_size, fullscreen_flags != 0);
         if fullscreen_flags != 0
             && let Some(hwnd) = top_bar
         {
             // Signal before staging can emit a spurious shell fullscreen-exit.
             BarProgress {
                 hwnd,
-                route: bar_route(source, sign, fullscreen_flags),
+                route,
                 height: clip.bottom,
                 from: 0,
                 to: 0,
             }
             .post(0);
+        }
+        // Pin while cloaked, before posting the first move to each window's
+        // thread. The existing staging barrier then covers both requests.
+        if !self.is_paused && !incoming.is_empty() {
+            self.float_layer
+                .prepare_workspace(entering, fullscreen_flags & 2 != 0, |h| {
+                    !self.scratchpad.contains(h) && incoming.iter().any(|&(id, _)| id == h)
+                });
         }
         let mut prepared = Vec::new();
         let entry_offset = -clip.bottom * sign;
@@ -442,17 +604,7 @@ impl WindowManager {
                 actual.left.abs_diff(target.left) <= 1 && actual.top.abs_diff(target.top) <= 1
             })
         };
-        if !prepared.iter().all(staged) {
-            let (_, rx) = POSITIONED.get_or_init(|| crossbeam_channel::bounded(1));
-            let deadline = std::time::Instant::now() + Duration::from_millis(12);
-            STAGING.store(true, std::sync::atomic::Ordering::Relaxed);
-            while std::time::Instant::now() < deadline && !prepared.iter().all(staged) {
-                if rx.recv_deadline(deadline).is_err() {
-                    break;
-                }
-            }
-            STAGING.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        wait_for_positions(|| prepared.iter().all(staged));
         prepared.retain(|pair| {
             if staged(pair) {
                 return true;
@@ -500,7 +652,8 @@ impl WindowManager {
             token: self.workspace_pan_token,
             foreground: WindowsApi::foreground_window().ok(),
             top_bar: top_bar.filter(|_| !protected),
-            fullscreen_flags,
+            route,
+            command: command.map(|m| Box::new(m.clone())),
             commit_only: protected,
             fullscreen,
             clip,
@@ -528,8 +681,16 @@ impl WindowManager {
             Window { hwnd }.restore_real(false);
         }
         pan.keep_bar_in_front();
-        tracing::debug!(source, target, "interactive workspace preview started");
-        Ok(())
+        tracing::debug!(
+            source,
+            target,
+            route,
+            bar = top_bar.is_some(),
+            incoming = pan.incoming.len(),
+            outgoing = pan.outgoing.len(),
+            command = command.is_some(),
+            "workspace preview started"
+        );
     }
 
     pub(crate) fn workspace_pan_move(
@@ -581,7 +742,16 @@ impl WindowManager {
             commit,
             "interactive workspace gesture released"
         );
-        if pan.commit_only {
+        self.settle_workspace_pan(commit)
+    }
+
+    fn settle_workspace_pan(&mut self, commit: bool) -> eyre::Result<()> {
+        let Some(pan) = self.workspace_pan.as_mut() else {
+            return Ok(());
+        };
+        if pan.commit_only
+            || (pan.command.is_some() && pan.incoming.is_empty() && pan.outgoing.is_empty())
+        {
             return self.finish_active_workspace_pan(commit);
         }
         pan.settling = Some(commit);
@@ -594,9 +764,13 @@ impl WindowManager {
         };
         let duration = crate::animation::workspace_transition_duration();
         let fraction = f64::from((to - from).abs()) / f64::from(pan.motion.height);
-        let duration = duration
-            .mul_f64(fraction.sqrt().max(0.40))
-            .clamp(Duration::from_millis(40), Duration::from_millis(220));
+        let duration = if pan.command.is_some() {
+            duration
+        } else {
+            duration
+                .mul_f64(fraction.sqrt().max(0.40))
+                .clamp(Duration::from_millis(40), Duration::from_millis(220))
+        };
         let positions = pan
             .positions(from)
             .into_iter()
@@ -623,13 +797,22 @@ impl WindowManager {
         self.finish_active_workspace_pan(false)
     }
 
-    pub(crate) fn interrupt_workspace_pan_for_gesture(&mut self) -> eyre::Result<()> {
-        let commit = self
-            .workspace_pan
-            .as_ref()
-            .and_then(|pan| pan.settling)
-            .unwrap_or(false);
-        self.finish_active_workspace_pan(commit)
+    pub(crate) fn finish_workspace_pan_before_input(&mut self) -> eyre::Result<()> {
+        let Some(pan) = &self.workspace_pan else {
+            return Ok(());
+        };
+        let commit = pan.settling.unwrap_or(false);
+        // A second command can arrive before the first landing frame. Do not
+        // sample a mid-slide HWND as the next float or fullscreen origin.
+        let origins: Windows = pan.outgoing.iter().chain(&pan.incoming).copied().collect();
+        self.finish_active_workspace_pan(commit)?;
+        wait_for_positions(|| {
+            origins.iter().all(|&(hwnd, rect)| {
+                WindowsApi::window_rect(hwnd)
+                    .map_or(true, |actual| actual.top.abs_diff(rect.top) <= 1)
+            })
+        });
+        Ok(())
     }
 
     fn finish_workspace_pan(&mut self, token: u64) -> eyre::Result<()> {
@@ -641,7 +824,7 @@ impl WindowManager {
     }
 
     fn finish_active_workspace_pan(&mut self, commit: bool) -> eyre::Result<()> {
-        let Some(pan) = self.workspace_pan.take() else {
+        let Some(mut pan) = self.workspace_pan.take() else {
             return Ok(());
         };
         native_frame::cancel_pan();
@@ -703,9 +886,15 @@ impl WindowManager {
             } else {
                 CycleDirection::Previous
             };
+            let event = pan
+                .command
+                .take()
+                .map_or(SocketMessage::CycleFocusWorkspace(direction), |message| {
+                    *message
+                });
             let published = crate::notify_subscribers(
                 Notification {
-                    event: NotificationEvent::Socket(SocketMessage::CycleFocusWorkspace(direction)),
+                    event: NotificationEvent::Socket(event),
                     state: State::from(&*self),
                 },
                 true,
@@ -715,7 +904,9 @@ impl WindowManager {
             Ok(())
         };
         if !commit {
-            self.sync_float_layer();
+            // An activation can cancel the preview before the fingers lift.
+            // Drop the target pins now, even while pan_active is still true.
+            self.sync_settled_float_layer(None);
         }
         // Converge client painting with the final hit-test geometry once at rest.
         for &(hwnd, _) in visible {
@@ -801,6 +992,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_jump_and_wrap_respect_their_own_targets_and_fullscreen_flags() {
+        for count in 2..=10 {
+            for source in 0..count {
+                for (cycle, sign) in [(CycleDirection::Previous, 1), (CycleDirection::Next, -1)] {
+                    let target = adjacent(source, sign, count);
+                    let cmd = SocketMessage::CycleFocusWorkspace(cycle);
+                    assert_eq!(
+                        command_direction(source, target, &cmd)
+                            .unwrap()
+                            .outgoing_offset(1),
+                        sign
+                    );
+                    for flags in 0..4 {
+                        let route = slide_route(source, target, count, sign, flags);
+                        assert_eq!(route >> 16, flags);
+                        assert_eq!(route & 65535, source * 2 + usize::from(sign < 0));
+                    }
+                }
+                for target in 0..count {
+                    let cmd = SocketMessage::FocusWorkspaceNumber(target);
+                    let direction = command_direction(source, target, &cmd);
+                    assert_eq!(direction.is_none(), source == target);
+                    if let Some(dir) = direction {
+                        let sign = dir.outgoing_offset(1);
+                        assert_eq!(sign, if target > source { -1 } else { 1 });
+                        for flags in 0..4 {
+                            let route = slide_route(source, target, count, sign, flags);
+                            assert_eq!(route >> 16, flags);
+                            assert_eq!(route & 65535 == 65535, source.abs_diff(target) > 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn floating_and_tiled_windows_travel_together_from_a_fullscreen_source() {
+        let screen = Rect {
+            left: 0,
+            top: 0,
+            right: 3120,
+            bottom: 2080,
+        };
+        let tile = Rect {
+            left: 11,
+            top: 79,
+            right: 1853,
+            bottom: 1990,
+        };
+        let float = Rect {
+            left: 146,
+            top: 672,
+            right: 760,
+            bottom: 520,
+        };
+        for sign in [-1, 1] {
+            let source = 2;
+            let target = adjacent(source, sign, 7);
+            let mut pan = WorkspacePan {
+                monitor: 0,
+                source,
+                target,
+                token: 9,
+                clip: screen,
+                foreground: None,
+                top_bar: Some(-101),
+                route: slide_route(source, target, 7, sign, 1),
+                command: Some(Box::new(SocketMessage::FocusWorkspaceNumber(target))),
+                commit_only: false,
+                fullscreen: Default::default(),
+                motion: Motion {
+                    height: screen.bottom,
+                    sign,
+                    distance: 0.0,
+                },
+                release: ReleaseMotion::new(None),
+                outgoing: vec![(-11, screen)],
+                parked_outgoing: vec![],
+                incoming: vec![(-12, tile), (-13, float)],
+                preview_transparency: vec![],
+                settling: Some(true),
+            };
+            let bar = pan.bar_progress(sign * screen.bottom).unwrap();
+            assert_eq!(bar.route >> 16, 1);
+            for step in (0..=screen.bottom).step_by(16) {
+                let positions = pan.positions(step * sign);
+                assert_eq!(positions[0].1, shifted(screen, step * sign));
+                assert_eq!(positions[1].1, shifted(tile, (step - screen.bottom) * sign));
+                assert_eq!(
+                    positions[2].1,
+                    shifted(float, (step - screen.bottom) * sign)
+                );
+                pan.motion.distance = f64::from(step);
+                assert_eq!(
+                    pan.bar_progress(step * sign).unwrap().value(1.0),
+                    step * 10000 / screen.bottom
+                );
+            }
+            assert_eq!(bar.value(0.0), 0);
+            assert!(bar.value(0.15) > 0 && bar.value(0.15) < 10000);
+            assert_eq!(bar.value(1.0), 10000);
+        }
+    }
+
+    #[test]
     fn fullscreen_bar_route_keeps_the_workspace_and_direction() {
         for flags in 0..4 {
             for sign in [1, -1] {
@@ -830,6 +1127,15 @@ mod tests {
         };
         assert!(matches_top_appbar(bar, monitor, area));
         assert!(!matches_top_appbar(bar, monitor, monitor));
+        assert!(matches_bar_frame(bar, monitor, monitor, true));
+        assert!(!matches_bar_frame(bar, monitor, monitor, false));
+        assert!(!matches_bar_frame(monitor, monitor, monitor, true));
+        assert!(!matches_bar_frame(
+            Rect { right: 400, ..bar },
+            monitor,
+            monitor,
+            true
+        ));
         assert!(!matches_top_appbar(
             Rect { right: 400, ..bar },
             monitor,
@@ -928,7 +1234,8 @@ mod tests {
             clip: frame,
             foreground: None,
             top_bar: None,
-            fullscreen_flags: 0,
+            route: 0,
+            command: None,
             commit_only: false,
             fullscreen: Default::default(),
             motion: Motion {
@@ -997,7 +1304,8 @@ mod tests {
             clip,
             foreground: None,
             top_bar: None,
-            fullscreen_flags: 0,
+            route: 0,
+            command: None,
             commit_only: true,
             fullscreen: Default::default(),
             motion: Motion {
@@ -1066,7 +1374,8 @@ mod tests {
             clip,
             foreground: None,
             top_bar: None,
-            fullscreen_flags: 0,
+            route: 0,
+            command: None,
             commit_only: false,
             fullscreen: Default::default(),
             motion: Motion {
@@ -1092,6 +1401,10 @@ mod tests {
         assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
         wm.workspace_pan_release().unwrap();
         assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        wm.finish_workspace_pan(99).unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 0);
+        wm.finish_workspace_pan_before_input().unwrap();
+        assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
         wm.finish_workspace_pan(1).unwrap();
         assert_eq!(wm.focused_workspace_idx().unwrap(), 1);
         assert!(wm.workspace_pan.is_none());
@@ -1165,7 +1478,8 @@ mod tests {
             clip: rect,
             foreground: None,
             top_bar: None,
-            fullscreen_flags: 0,
+            route: 0,
+            command: None,
             commit_only: false,
             fullscreen: Default::default(),
             motion: Motion {

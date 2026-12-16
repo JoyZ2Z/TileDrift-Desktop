@@ -30,9 +30,9 @@ Setup builds this fork of Komorebi, configures YASB and whkd, registers two sign
 
 - **Preview first.** Run `.\setup.cmd -PrepareOnly -Root C:\Temp\KomoDesk-preview` to prepare the profiles and shortcuts without starting the desktop or registering tasks.
 - **Touchpad.** Continuous three-finger gestures require a Windows Precision Touchpad. If Windows still handles the old gestures, sign out and back in.
-- **Keyboard and mouse.** Install AutoHotkey v2 separately for Scratchpad shortcuts, Alt+Z and Alt+drag. The script handles a tap of Left Win, Win+1, Win+2 and Win with the key to the left of 1. Use Ctrl+Esc or Right Win for Start.
+- **Keyboard and mouse.** Install AutoHotkey v2 separately for Scratchpad shortcuts, Alt+Z, Alt+Shift+Z and Alt+drag. The script handles a tap of Left Win, Win+1, Win+2 and Win with the key to the left of 1. Use Ctrl+Esc or Right Win for Start.
 
-Workspace I uses Scrolling. A single column fills the available width. With two or more columns, the default view shows two side by side. The other workspaces start in Vertical Stack. To use BSP or put the main window on the right as in the demo, edit the [layout template](templates/komorebi/komorebi.json) before installation.
+Workspace I uses Scrolling. When only one tiled window remains, it fills the workspace while keeping the bar and gaps. Its previous column width returns when you open or restore another tile. Floating windows and Scratchpad members do not count. The default view shows two columns side by side. The other workspaces start in Vertical Stack. To use BSP or put the main window on the right as in the demo, edit the [layout template](templates/komorebi/komorebi.json) before installation.
 
 ## Controls
 
@@ -44,7 +44,8 @@ Workspace I uses Scrolling. A single column fills the available width. With two 
 | Move a window or column | Alt+Shift+W/A/S/D or four-finger horizontal swipe to swap columns |
 | Join the column on the left / split out | Alt+Shift+← / Alt+Shift+G |
 | Resize a column / toggle full width | Left Alt + left-button drag / Alt+F |
-| Minimize and restore the same window | Alt+Z |
+| Minimize the current window. Repeat without another action to restore it | Alt+Z |
+| Restore all minimized windows here, or minimize all if none are minimized | Alt+Shift+Z |
 | Hide or recall Scratchpad | Tap Left Win |
 | Add and remember / remove and forget | Win+1 / Win+2 |
 | Switch between the last two members / browse all | Tap Win+<kbd>&#96;</kbd> and release Win / hold Win and tap <kbd>&#96;</kbd> repeatedly (key left of 1) |
@@ -57,7 +58,7 @@ Workspace I uses Scrolling. A single column fills the available width. With two 
 | Send a window to the nearest empty workspace | Alt+Shift+N |
 | Toggle the large-print whkd shortcut guide | Alt+I or [whkdrc](templates/komorebi/whkdrc) |
 
-**Resizing in Scrolling.** Hold Left Alt and drag horizontally with the left mouse button from the left or right third of a window. The pointer moves freely. The border turns green while the window snaps to one third, half, two thirds or full workspace width. Keep dragging to ease out of the snap. Releasing or cancelling restores the original border color. Starting on a stop allows immediate fine control. Full width keeps the top bar and gaps. Dragging a border without Alt skips snapping.
+**Resizing in Scrolling.** Drag a side border, or hold Left Alt and drag horizontally with the left mouse button from the left or right third of a window. Both methods keep the pointer in place and use the same snap points. The border turns green while the window snaps to one third, half, two thirds or full workspace width. Keep dragging to ease out of the snap. Releasing or cancelling restores the original border color. Starting on a stop allows immediate fine control. Full width keeps the top bar and gaps.
 
 At the start of each drag, Komorebi checks the minimum widths of the windows sharing the column and skips stops that are too narrow. An app that needs more than a third of the screen can still snap to half width or wider.
 

@@ -109,11 +109,9 @@ pub(crate) fn resize_drag_edge(ws: &crate::workspace::Workspace, hwnd: isize, si
 /// seen catching up
 pub struct Snapping {
     previous_anchor: Option<(isize, Rect)>,
-    previous_pinned: isize,
 }
 
 thread_local! {
-    static PINNED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static RESIZE_PREVIEW_ANCHOR: std::cell::Cell<Option<(isize, Rect)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -128,7 +126,6 @@ impl Snapping {
         STEPPING.store(true, Ordering::SeqCst);
         Self {
             previous_anchor: RESIZE_PREVIEW_ANCHOR.replace(None),
-            previous_pinned: PINNED.replace(0),
         }
     }
 
@@ -142,7 +139,6 @@ impl Snapping {
 impl Drop for Snapping {
     fn drop(&mut self) {
         RESIZE_PREVIEW_ANCHOR.set(self.previous_anchor);
-        PINNED.set(self.previous_pinned);
         STEPPING.store(false, Ordering::SeqCst);
         PACED.store(false, Ordering::SeqCst);
     }
@@ -428,8 +424,6 @@ static STEPS: OnceLock<Sender<()>> = OnceLock::new();
 
 /// What the workspace was when the user took hold of the edge of a window
 struct Kept {
-    bounds: Option<edge::Bounds>,
-    edge: Option<edge::Drag>,
     alt_resize: bool,
     hwnd: isize,
     monitor_idx: usize,
@@ -469,7 +463,7 @@ pub(crate) fn arm_alt_resize(hwnd: isize, side: u8) {
 /// Whether the window is one that the user has hold of by an edge, which is
 /// theirs until they let go: it is not put on its tile by a layout
 pub(crate) fn native_drag_owns(hwnd: isize) -> bool {
-    is_dragging(hwnd) && PINNED.get() != hwnd
+    is_dragging(hwnd)
 }
 
 pub fn is_dragging(hwnd: isize) -> bool {
@@ -726,24 +720,7 @@ impl WindowManager {
             return;
         }
 
-        let bounds = (workspace.is_scrolling() && alt_side.is_none_or(|side| side <= 2))
-            .then(|| {
-                edge::Bounds::new(
-                    workspace.scrolling.as_ref()?,
-                    workspace.container_idx_for_window(hwnd)?,
-                    resize_room(workspace)?,
-                )
-            })
-            .flatten();
-        let edge = bounds.filter(|_| alt_side.is_none()).and_then(|bounds| {
-            let tile = *workspace
-                .latest_layout
-                .get(workspace.container_idx_for_window(hwnd)?)?;
-            edge::Drag::start(hwnd, tile, started_from, bounds)
-        });
         *KEPT.lock() = Some(Kept {
-            bounds,
-            edge,
             alt_resize: alt_side.is_some(),
             hwnd,
             monitor_idx,
@@ -773,16 +750,14 @@ impl WindowManager {
             return Ok(());
         }
 
-        let mut pinned = kept.edge.as_ref().and_then(edge::Drag::target);
-        let mut now = match pinned {
-            Some(rect) => rect,
-            None => WindowsApi::window_rect(kept.hwnd)?,
-        };
+        // This path belongs to Windows (title bars, keyboard sizing and
+        // native fallbacks). Never start a second pointer reader here.
+        let now = WindowsApi::window_rect(kept.hwnd)?;
 
         // a window moved by its title bar changes no tile until it is let go,
         // and a drag that has gone back to where it began is a step that puts
         // the neighbours back
-        if pinned.is_none() && !is_resized(&kept.started_from, &now) && !kept.stepped {
+        if !is_resized(&kept.started_from, &now) && !kept.stepped {
             return Ok(());
         }
 
@@ -802,7 +777,7 @@ impl WindowManager {
             || workspace.layer != WorkspaceLayer::Tiling
             || workspace.maximized_window.is_some()
             || workspace.monocle_container.is_some()
-            || (kept.bounds.is_some() && !workspace.is_scrolling())
+            || (kept.scrolling.is_some() && !workspace.is_scrolling())
         {
             return Ok(());
         }
@@ -811,28 +786,12 @@ impl WindowManager {
             return Ok(());
         };
         let tile = kept.latest_layout.get(idx);
-        // Only Windows border drags use the physical screen-edge fallback.
-        // Use the entire displacement on the crossing frame, even if there
-        // is no more input before release.
-        if !kept.alt_resize
-            && kept.edge.is_none()
-            && let (Some(bounds), Some(&tile)) = (kept.bounds, tile)
-            && let Some(drag) = edge::Drag::handoff(kept.hwnd, tile, now, bounds)
-        {
-            now = drag.initial_target();
-            pinned = Some(now);
-            kept.edge = Some(drag);
-        }
         workspace.resize_dimensions = kept.resize_dimensions.clone();
         workspace.latest_layout = kept.latest_layout.clone();
         workspace.scrolling = kept.scrolling.clone();
 
         workspace.focus_container(idx);
-        let started_from = if pinned.is_some() {
-            tile.copied().unwrap_or(kept.started_from)
-        } else {
-            drag_origin(&kept.started_from, &now, tile)
-        };
+        let started_from = drag_origin(&kept.started_from, &now, tile);
 
         for (edge, sizing, by) in edges_moved(&started_from, &now) {
             self.resize_window(edge, sizing, by, false)?;
@@ -840,19 +799,7 @@ impl WindowManager {
 
         kept.stepped = true;
 
-        let _snapping = if pinned.is_some() {
-            if let (Some(space), Some(edge)) = (
-                self.focused_workspace_mut()?.scrolling.as_mut(),
-                kept.edge.as_ref(),
-            ) {
-                space.constrain_resize(edge.keep_right());
-            }
-            let step = Snapping::new(true);
-            PINNED.set(kept.hwnd);
-            step
-        } else {
-            Snapping::for_drag(kept.hwnd, now)
-        };
+        let _snapping = Snapping::for_drag(kept.hwnd, now);
         native_frame::with_frame(|| {
             self.focused_monitor_mut()
                 .ok_or_else(|| eyre::eyre!("there is no monitor"))
@@ -874,23 +821,6 @@ impl WindowManager {
                         && ws.maximized_window.is_none()
                 })
         })
-    }
-
-    pub(crate) fn pinned_resize(&self, hwnd: isize) -> Option<(Rect, Rect, bool)> {
-        let kept = KEPT.lock();
-        let k = kept.as_ref()?;
-        let ws = self.focused_workspace().ok()?;
-        if hwnd != k.hwnd
-            || self.focused_monitor_idx() != k.monitor_idx
-            || self.focused_workspace_idx().ok() != Some(k.workspace_idx)
-            || !ws.is_scrolling()
-            || ws.containers().len() != k.containers
-        {
-            return None;
-        }
-        let tile = *k.latest_layout.get(ws.container_idx_for_window(hwnd)?)?;
-        let drag = k.edge.as_ref()?;
-        Some((tile, drag.target()?, drag.keep_right()))
     }
 
     /// The user has let go: the workspace is what it was when they took hold,

@@ -149,7 +149,7 @@ impl WindowManager {
                 if self.pan_active {
                     self.pan_gesture(PanGesture::Cancel)?;
                 }
-                self.interrupt_workspace_pan_for_gesture()?;
+                self.finish_workspace_pan_before_input()?;
                 self.pan_active = true;
                 self.gesture_axis = Undecided(None);
                 Ok(())

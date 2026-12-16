@@ -1,4 +1,4 @@
-﻿#Requires AutoHotkey v2.0
+#Requires AutoHotkey v2.0
 #SingleInstance Ignore
 #NoTrayIcon
 ListLines False
@@ -6,17 +6,47 @@ KeyHistory 0
 CoordMode "Mouse", "Screen"
 SetWinDelay -1
 A_MenuMaskKey := "vkE8"
+SetKeyDelay -1, -1
+
+; Validate the owner once before enabling the static hotkeys. The launcher
+; owns the script's lifetime. Also fail closed if its parent disappears.
+if !DesktopReady()
+    ExitApp
+SetTimer CheckDesktopOwner, 5000
+
+CheckDesktopOwner() {
+    if !DesktopReady()
+        ExitApp
+}
 
 ; Restrict the binding to the daemon started from our own directory.
 ; A stale script cannot take shortcuts from another installation.
 DesktopReady() {
     static owner := A_Args.Length && IsInteger(A_Args[1]) ? Integer(A_Args[1]) : 0
     static daemon := A_ScriptDir "\bin\komorebi.exe"
-    try {
-        id := owner ? ProcessExist(owner) : ProcessExist("komorebi.exe")
-        return id && ProcessGetPath(id) = daemon
+    ; Keep a synchronization handle to this instance. A recycled PID or a
+    ; transient ProcessGetPath failure cannot change ownership mid-session.
+    static process := 0
+    if !process {
+        try {
+            id := owner ? ProcessExist(owner) : ProcessExist("komorebi.exe")
+            if !id
+                return false
+            handle := DllCall("OpenProcess", "uint",0x100000, "int",0, "uint",id, "ptr")
+            if !handle
+                return false
+            try {
+                if ProcessGetPath(id) = daemon
+                    process := handle
+            } finally {
+                if !process
+                    DllCall("CloseHandle", "ptr",handle)
+            }
+        } catch {
+            return false
+        }
     }
-    return false
+    return process && DllCall("WaitForSingleObject", "ptr",process, "uint",0, "uint") = 0x102
 }
 
 ; Windows WMSZ_* values, with the centre reserved for normal app input.
@@ -27,18 +57,14 @@ ResizeSide(x, y, w, h) {
          + (3*y < h ? 3 : 3*y > 2*h ? 6 : 0)
 }
 
-Managed(id, list) {
-    return id && RegExMatch(list, "(?:\[|,)\s*" id "\s*(?:,|\])")
-}
-
-; Keep the original grip. Only the manager knows which column or strip
-; boundary is reached. Here we only wait for a focus pan to finish.
+; Keep the original grip across activation. The manager uses the geometry
+; after the focus pan, never the application's partially moved frame.
 ReadyForResize(l, r, ml, mr) {
     return (l >= ml-2 && r <= mr+2) || r-l >= mr-ml
 }
 
 IsHeld(job) {
-    return GetKeyState("LButton","P") && !GetKeyState("Escape","P")
+    return !job.motion.done && GetKeyState("LButton","P") && !GetKeyState("Escape","P")
         && WinActive(job.win) && !WinGetMinMax(job.win)
 }
 
@@ -120,20 +146,25 @@ DeskSend(s, request, data) {
     return DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") = n
 }
 
-DeskRequest(request, drag := false) {
-    s := DeskConnect(drag ? 300 : 45)
+DeskRequest(request, drag := false, timeout := 45) {
+    s := DeskConnect(drag ? 300 : timeout)
     if s = -1
         return ""
+    signal := false
     try {
         data := Buffer(128, 0)
+        if drag {
+            signal := ColumnSignal(s)
+            if !signal
+                return false
+        }
         if !DeskSend(s, request, data)
             return ""
         if drag {
-            reply := ColumnReply(s, data)
+            reply := ColumnReply(s, data, signal)
             if reply != 1
                 return false
-            ; Never switch to native sizing halfway through a failed stream.
-            FollowColumn(s, data, drag)
+            FollowColumn(s, data, drag, signal)
             return true
         }
         DllCall("Ws2_32\shutdown","ptr",s,"int",1)
@@ -141,43 +172,144 @@ DeskRequest(request, drag := false) {
         return count>0 ? Trim(StrGet(data,count,"UTF-8"), " " chr(10) chr(13)) : ""
     } finally {
         DllCall("Ws2_32\closesocket","ptr",s)
+        if signal
+            DllCall("Ws2_32\WSACloseEvent", "ptr",signal.handle)
     }
 }
 
-ColumnReply(s, data) {
-    if DllCall("Ws2_32\recv", "ptr",s, "ptr",data, "int",1, "int",0, "int") != 1
-        return 0
-    return NumGet(data, 0, "uchar") - Ord("0")
+; Trigger only on a real non-client grip. Client splitters and scroll bars
+; may use identical cursors, so the cursor alone is never sufficient.
+BorderSide(hit) {
+    return (hit >= 10 && hit <= 17) ? hit-9 : 0
 }
 
-ColumnFrame(job, x, y, phase := 0) {
-    return "[" phase "," (x-job.x) "," (y-job.y) "]"
+; A physical press owns the hook, never a socket request. Windows supplies
+; proposed screen pixels. Each proposal starts at the same stationary point.
+; No ClipCursor state to restore, no cursor warps, no device-unit multiplier.
+class GripMotion {
+    static active := false
+    dx := 0
+    dy := 0
+    done := false
+    handle := 0
+
+    __New(x, y) {
+        this.x := x
+        this.y := y
+    }
+
+    move(x, y) {
+        this.dx := Max(-131072, Min(131072, this.dx + x - this.x))
+        this.dy := Max(-131072, Min(131072, this.dy + y - this.y))
+    }
+
+    static start() {
+        static proc := CallbackCreate(GripMouseEvent, "Fast", 3)
+        if GripMotion.active
+            return false
+        point := Buffer(8)
+        if !DllCall("GetPhysicalCursorPos", "ptr",point)
+            return false
+        m := GripMotion(NumGet(point,0,"int"), NumGet(point,4,"int"))
+        m.handle := DllCall("SetWindowsHookExW", "int",14, "ptr",proc,
+            "ptr",DllCall("GetModuleHandleW","ptr",0,"ptr"), "uint",0, "ptr")
+        if !m.handle
+            return false
+        GripMotion.active := m
+        return m
+    }
+
+    stop() {
+        this.done := true
+        if GripMotion.active == this
+            GripMotion.active := false
+        if this.handle {
+            DllCall("UnhookWindowsHookEx", "ptr",this.handle)
+            this.handle := 0
+        }
+    }
 }
 
-; The manager acknowledges each frame before we sample again. A busy app
-; cannot queue a trail of stale mouse positions. No timer runs while idle.
-FollowColumn(s, data, job) {
-    global sizing
-    x := job.x, y := job.y, last := A_TickCount, retry := false
+; Runs on the hotkey thread. Never query another process, send a frame or
+; wait for input here. Pass button-up through even if Alt was released first.
+GripMouseEvent(code, msg, data) {
+    m := GripMotion.active
+    if code = 0 && m && !m.done {
+        if msg = 0x202 || msg = 0x201
+            m.done := true
+        else if msg = 0x200 {
+            if !(NumGet(data,12,"uint") & 1)
+                m.move(NumGet(data,0,"int"), NumGet(data,4,"int"))
+            return 1
+        }
+    }
+    return DllCall("CallNextHookEx","ptr",0,"int",code,"uptr",msg,"ptr",data,"ptr")
+}
+
+; WSAEventSelect also makes the socket nonblocking. Wake on FD_READ or
+; FD_CLOSE rather than sleeping for a system timer tick on every frame.
+ColumnSignal(s) {
+    wait := Buffer(A_PtrSize)
+    events := Buffer(44, 0)
+    handle := DllCall("Ws2_32\WSACreateEvent","ptr")
+    if !handle
+        return false
+    if DllCall("Ws2_32\WSAEventSelect", "ptr",s, "ptr",handle, "int",0x21) {
+        DllCall("Ws2_32\WSACloseEvent", "ptr",handle)
+        return false
+    }
+    NumPut("ptr",handle,wait)
+    return {handle:handle, wait:wait, events:events}
+}
+
+; Keep the hook responsive while waiting for the manager. In particular
+; never block the input thread in recv during a focus animation.
+ColumnReply(s, data, signal) {
+    start := A_TickCount
+    loop {
+        n := DllCall("Ws2_32\recv", "ptr",s, "ptr",data, "int",1, "int",0, "int")
+        if n = 1
+            return NumGet(data, 0, "uchar") - Ord("0")
+        if n != -1 || DllCall("Ws2_32\WSAGetLastError") != 10035
+            return 0
+        left := 360 - ((A_TickCount-start) & 0xFFFFFFFF)
+        if left <= 0
+            return 0
+        ready := DllCall("MsgWaitForMultipleObjectsEx", "uint",1, "ptr",signal.wait,
+            "uint",left, "uint",0x40, "uint",4, "uint")
+        if ready = 0 {
+            if DllCall("Ws2_32\WSAEnumNetworkEvents","ptr",s,"ptr",signal.handle,"ptr",signal.events)
+                return 0
+        } else if ready = 1 {
+            Sleep -1
+        } else
+            return 0
+    }
+}
+
+ColumnFrame(motion, phase := 0) {
+    return "[" phase "," motion.dx "," motion.dy "]"
+}
+
+; One frame in flight. Holding still needs only a two-second heartbeat.
+FollowColumn(s, data, job, signal) {
+    m := job.motion
+    x := 0, y := 0, last := A_TickCount, retry := false
     loop {
         cancel := GetKeyState("Escape","P")
-        done := cancel || !sizing || !GetKeyState("LButton","P") || !WinActive(job.win)
-        if job.HasOwnProp("released") {
-            mx := job.released.x, my := job.released.y
-        } else {
-            MouseGetPos &mx, &my
-        }
-        if !done && !retry && mx = x && my = y && A_TickCount-last < 2000 {
+        done := m.done || cancel || !GetKeyState("LButton","P") || !WinActive(job.win)
+        if done
+            m.stop()
+        if !done && !retry && m.dx = x && m.dy = y && A_TickCount-last < 2000 {
             Sleep 8
             continue
         }
-        x := mx, y := my
-        frame := ColumnFrame(job, x, y, cancel ? 2 : done ? 1 : 0)
-        n := StrPut(frame chr(10), data, "UTF-8") - 1
-        if DllCall("Ws2_32\send", "ptr",s, "ptr",data, "int",n, "int",0, "int") != n || done
+        x := m.dx, y := m.dy
+        frame := ColumnFrame(m, cancel ? 2 : done ? 1 : 0)
+        if !DeskSend(s, frame, data) || done
             return
         last := A_TickCount
-        reply := ColumnReply(s, data)
+        reply := ColumnReply(s, data, signal)
         if reply != 1 && reply != 2
             return
         retry := reply = 2
@@ -187,8 +319,12 @@ FollowColumn(s, data, job) {
 
 target := false
 sizing := false
-CanResize() {
-    global target
+CanResize(border) {
+    global target, sizing
+    if sizing || LeftWinTap.guard
+        return false
+    if border && !InStr("|SizeWE|SizeNS|SizeNWSE|SizeNESW|Unknown|", "|" A_Cursor "|")
+        return false
     target := false
     try {
         MouseGetPos &x, &y, &id
@@ -197,102 +333,135 @@ CanResize() {
         win := "ahk_id " id
         if WinGetMinMax(win) != 0 || !(WinGetStyle(win) & 0x40000)
             return false
-        WinGetPos &l, &t, &w, &h, win
-        side := ResizeSide(x-l, y-t, w, h)
-        if !side || !Managed(id, FileRead(EnvGet("LOCALAPPDATA") "\komorebi\komorebi.hwnd.json"))
+        if border {
+            pos := ((y & 65535) << 16) | (x & 65535)
+            hit := 0
+            if !DllCall("SendMessageTimeoutW", "ptr",id, "uint",0x84, "uptr",0, "ptr",pos,
+                "uint",0x23, "uint",12, "uptr*",&hit, "ptr")
+                return false
+            side := BorderSide(hit)
+        } else {
+            WinGetPos &l, &t, &w, &h, win
+            side := ResizeSide(x-l, y-t, w, h)
+        }
+        if !side || DeskRequest(ColumnRequest(id, 0), false, 20) != "1"
             return false
-        target := {id:id,win:win, side:side, x:x, y:y, pos:((y & 65535)<<16) | (x & 65535)}
+        target := {id:id,win:win,side:side}
         return true
     }
     return false
 }
 
-#HotIf CanResize()
-<!LButton:: {
-    global target, sizing
-    job := target
-    target := false
-    if !job
+#HotIf CanResize(true)
+LButton::BeginResize(target)
+#HotIf CanResize(false)
+<!LButton::BeginResize(target)
+#HotIf
+
+BeginResize(job) {
+    global sizing
+    MinimizePair.clear()
+    if !job || sizing || !GetKeyState("LButton","P")
         return
+    sizing := job
     try {
+        job.motion := GripMotion.start()
+        if !job.motion
+            return
         activating := !WinActive(job.win)
         if activating
             WinActivate job.win
-        if !WinWaitActive(job.win,,0.15) || !GetKeyState("LButton", "P") || WinGetMinMax(job.win)
+        if !WinWaitActive(job.win,,0.15) || !IsHeld(job)
             return
         side := ResolveEdge(job, activating)
-        if !side || !IsHeld(job)
-            return
-        sizing := job
-        ; Only a rejected column request may start a Windows sizing loop.
-        ; After the manager accepts, it is the only writer through button-up.
-        if Mod(side, 3) && DeskRequest(ColumnRequest(job.id, side), job) {
-            sizing := false
-            return
-        }
-        if !sizing || !IsHeld(job) {
-            sizing := false
-            return
-        }
-        edge := DeskRequest('{"type":"ResizeDragEdge","content":[' job.id ',' side ']}')
-        if IsInteger(edge)
-            side := Integer(edge)
-        if !side || !IsHeld(job) {
-            sizing := false
-            return
-        }
-        PostMessage 0x112, 0xF000 | side, job.pos,, job.win
+        if side && IsHeld(job)
+            DeskRequest(ColumnRequest(job.id, side), job)
     } catch {
+        ; Losing the target or the manager ends just this drag.
+    } finally {
+        if job.HasOwnProp("motion") && job.motion
+            job.motion.stop()
         sizing := false
     }
 }
 
-; Pass the physical release through even when Alt was released first.
 #HotIf sizing
 ~*LButton Up:: {
-    global sizing
-    if IsObject(sizing) {
-        MouseGetPos &x, &y
-        sizing.released := {x:x, y:y}
-    }
-    sizing := false
+    if GripMotion.active
+        GripMotion.active.done := true
 }
 #HotIf
 
-; Only Alt+Z creates a return slot. Focus transfers during minimization
-; do not replace it. Keep at most one live slot per monitor/workspace.
+; A return slot belongs to one uninterrupted Alt+Z sequence. The watch
+; accepts no text and ends on the first unrelated physical key.
 class MinimizePair {
-    static slots := Map()
-    static desk() {
-        m := DeskQuery("FocusedMonitorIndex")
-        w := DeskQuery("FocusedWorkspaceIndex")
-        return IsInteger(m) && IsInteger(w) ? m ":" w : ""
+    static slot := 0
+    static busy := false
+
+    static clear() {
+        old := this.slot
+        this.slot := 0
+        if old
+            old.watch.Stop()
     }
+
+    static arm(key, h, owner) {
+        this.clear()
+        watch := InputHook("V L0 I1")
+        watch.KeyOpt("{All}", "E")
+        watch.KeyOpt("{LAlt}{RAlt}{z}{vkE8}", "-E")
+        watch.OnEnd := (ended) => MinimizePair.expired(ended)
+        slot := {desk:key, h:h, owner:owner, at:A_TickCount, watch:watch, focus:0}
+        this.slot := slot
+        watch.Start()
+        return slot
+    }
+
+    static expired(watch) {
+        if this.slot && this.slot.watch == watch
+            this.slot := 0
+    }
+
+    static rememberFocus(slot) {
+        ; Sample the automatic hand-off only once. Ignore stale timers.
+        if this.slot == slot && slot.watch.InProgress && DllCall("IsIconic","ptr",slot.h) {
+            h := WinExist("A")
+            if h != slot.h
+                slot.focus := h
+        }
+    }
+
     static identity(h) {
         pid := 0
         tid := DllCall("GetWindowThreadProcessId","ptr",h,"uint*",&pid,"uint")
         return tid && pid ? pid ":" tid : ""
     }
-    static pick(key, slot, owner, minimized) {
+
+    static pick(key, slot, owner, minimized, current := 0) {
         if key = ""
             return "skip"
-        if !slot || owner = "" || owner != slot.owner
+        if !slot || !slot.watch.InProgress || key != slot.desk || owner = "" || owner != slot.owner
+            return "minimize"
+        if slot.focus && current && current != slot.focus
             return "minimize"
         if minimized
             return "restore"
-        ; A fast second press can arrive before SW_MINIMIZE is visible.
-        return A_TickCount-slot.at < 250 ? "skip" : "minimize"
+        ; Never pass a second press on to the neighbour while Windows
+        ; is still processing the first minimize.
+        return ((A_TickCount-slot.at) & 0xffffffff) < 350 ? "skip" : "minimize"
     }
+
     static toggle() {
         current := WinExist("A")
-        key := this.desk()
-        if key = ""
+        key := DeskQuery("MinimizeContext")
+        if !RegExMatch(key, "^\d+:\d+:\d+:\d+$") || current != WinExist("A")
             return
-        slot := this.slots.Get(key, 0)
+        slot := this.slot
         op := this.pick(key, slot, slot ? this.identity(slot.h) : "",
-            slot && DllCall("IsIconic","ptr",slot.h))
+            slot && DllCall("IsIconic","ptr",slot.h), current)
         if op = "skip"
             return
+        this.clear()
         if op = "restore" {
             h := slot.h
             cloaked := 0
@@ -301,33 +470,51 @@ class MinimizePair {
             if cloaked {
                 ; Only Komorebi may unpark a hidden Scratchpad member.
                 PadDispatch(h)
-            } else {
-                ; SW_RESTORE preserves a previously maximized window.
-                if !DllCall("ShowWindowAsync","ptr",h,"int",9)
-                    return
+            } else if DllCall("ShowWindowAsync","ptr",h,"int",9) {
                 WinActivate "ahk_id " h
             }
-            this.slots.Delete(key)
             return
         }
-        if slot
-            this.slots.Delete(key)
-        if !current || current != WinExist("A") || DllCall("IsIconic","ptr",current)
+        if !current || DllCall("IsIconic","ptr",current)
             return
         win := "ahk_id " current
         if WinGetClass(win) ~= "^(Progman|WorkerW|Shell_(Secondary)?TrayWnd|MultitaskingViewFrame|XamlExplorerHostIslandWindow)$"
             return
         owner := this.identity(current)
-        if owner != "" && current = WinExist("A") && DllCall("ShowWindowAsync","ptr",current,"int",6)
-            this.slots[key] := {h:current, owner:owner, at:A_TickCount}
+        if owner = "" || current != WinExist("A")
+            return
+        slot := this.arm(key, current, owner)
+        if !DllCall("ShowWindowAsync","ptr",current,"int",6) {
+            this.clear()
+            return
+        }
+        SetTimer () => MinimizePair.rememberFocus(slot), -180
+    }
+
+    static press(batch) {
+        if this.busy
+            return
+        this.busy := true
+        try {
+            if batch {
+                this.clear()
+                DeskNotify('{"type":"ToggleWorkspaceMinimize"}')
+            } else {
+                this.toggle()
+            }
+        } catch {
+            this.clear()
+        } finally {
+            KeyWait "z"
+            this.busy := false
+        }
     }
 }
 
-#HotIf DesktopReady()
-!z:: {
-    try MinimizePair.toggle()
-    KeyWait "z"
-}
+$!z::MinimizePair.press(false)
+$!+z::MinimizePair.press(true)
+#HotIf MinimizePair.slot
+~z::MinimizePair.clear()
 #HotIf
 
 ; Keep both physical Win events intact. Mask Start on key-down so the shell
@@ -360,15 +547,16 @@ class LeftWinTap {
     }
 }
 
-#HotIf DesktopReady()
+; Native hotkey matching must not wait for a script predicate, a process
+; lookup or IPC. SendEvent leaves the keyboard hook installed throughout.
 ~*LWin:: {
     Critical
-    Send "{Blind}{vkE8}"
+    SendEvent "{Blind}{vkE8}"
+    MinimizePair.clear()
     LeftWinTap.start()
     if GetKeyState("Alt","P") || GetKeyState("Control","P") || GetKeyState("Shift","P") || GetKeyState("RWin","P")
         LeftWinTap.cancel()
 }
-#HotIf LeftWinTap.guard || PadCycle.active()
 ~*LWin Up:: {
     Critical
     cycled := PadCycle.finish()
@@ -377,29 +565,56 @@ class LeftWinTap {
     if alone && !cycled
         PadDispatch("recent")
 }
-#HotIf PadCycle.active()
 ~*RWin Up::PadCycle.finish()
-#HotIf LeftWinTap.guard
-~*LButton::LeftWinTap.cancel()
-~*RButton::LeftWinTap.cancel()
-~*MButton::LeftWinTap.cancel()
-~*XButton1::LeftWinTap.cancel()
-~*XButton2::LeftWinTap.cancel()
-~*WheelUp::LeftWinTap.cancel()
-~*WheelDown::LeftWinTap.cancel()
+
+CancelPendingTap() {
+    LeftWinTap.cancel()
+    MinimizePair.clear()
+}
+
+#HotIf LeftWinTap.guard || MinimizePair.slot
+~*LButton::CancelPendingTap()
+~*RButton::CancelPendingTap()
+~*MButton::CancelPendingTap()
+~*XButton1::CancelPendingTap()
+~*XButton2::CancelPendingTap()
+~*WheelUp::CancelPendingTap()
+~*WheelDown::CancelPendingTap()
+~*WheelLeft::CancelPendingTap()
+~*WheelRight::CancelPendingTap()
 #HotIf
 
-PadDispatch(action) {
-    static cli := A_ScriptDir "\bin\komorebi-window-action.exe"
-    if !DesktopReady() || !FileExist(cli)
-        return
-    if action = "add" || action = "remove" {
-        h := WinExist("A")
-        if !h
-            return
-        action .= " " Format("{:d}", h)
+DeskNotify(request) {
+    s := DeskConnect(80)
+    if s = -1
+        return false
+    try {
+        return DeskSend(s, request, Buffer(128, 0))
+    } finally {
+        DllCall("Ws2_32\shutdown", "ptr",s, "int",1)
+        DllCall("Ws2_32\closesocket", "ptr",s)
     }
-    try Run('"' cli '" scratchpad ' action,, "Hide")
+}
+
+PadRequest(action, h := 0) {
+    if action = "recent"
+        value := '"Recent"'
+    else if action = "add" && h
+        value := '{"Add":' h '}'
+    else if action = "remove" && h
+        value := '{"Remove":' h '}'
+    else if IsInteger(action) && action > 0
+        value := '{"Pick":' action '}'
+    else
+        return ""
+    return '{"type":"ToggleScratchpad","content":' value '}'
+}
+
+PadDispatch(action) {
+    h := (action = "add" || action = "remove") ? WinExist("A") : 0
+    request := PadRequest(action, h)
+    if request != "" && DesktopReady()
+        DeskNotify(request)
 }
 
 ; One connection per physical Win hold. All steps reach the manager in
@@ -442,8 +657,6 @@ PadChord(action, key) {
     KeyWait key
 }
 
-#HotIf DesktopReady()
 $#SC029::PadChord("cycle", "SC029")
 $#1::PadChord("add", "1")
 $#2::PadChord("remove", "2")
-#HotIf

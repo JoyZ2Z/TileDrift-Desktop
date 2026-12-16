@@ -1506,7 +1506,6 @@ impl WindowManager {
             WindowManagerEvent::MoveResizeEnd(_, window) => {
                 // the workspace is as it was when the user took hold, which is what the
                 // end of a drag is worked out from, with steps or without
-                let pinned = self.pinned_resize(window.hwnd);
                 let snap_width = self.snap_alt_resize_on_release(window.hwnd);
                 let _snapping = self.live_resize_end();
                 let _verify =
@@ -1603,11 +1602,8 @@ impl WindowManager {
                 {
                     // If we have moved across the monitors, use that override, otherwise determine
                     // if a move has taken place by ruling out a resize
-                    let (old_position, new_position, keep_right) =
-                        pinned.unwrap_or((old_position, new_position, false));
                     let is_move = moved_across_monitors
-                        || (pinned.is_none()
-                            && new_position.right == old_position.right
+                        || (new_position.right == old_position.right
                             && new_position.bottom == old_position.bottom);
 
                     if is_move {
@@ -1742,9 +1738,9 @@ impl WindowManager {
                             && self.focused_workspace()?.is_scrolling()
                             && let Some(space) = self.focused_workspace_mut()?.scrolling.as_mut()
                         {
-                            space.constrain_resize(keep_right);
+                            space.constrain_resize(false);
                         }
-                        if pinned.is_some() || new_position != old_position {
+                        if new_position != old_position {
                             self.update_focused_workspace(false, false)?;
                         }
                     }
@@ -1916,7 +1912,7 @@ impl WindowManager {
         let mouse_follows_focus = self.mouse_follows_focus;
         let offset = self.work_area_offset;
 
-        if let Some(monitor) = self.focused_monitor_mut() {
+        if let Some(monitor) = self.monitors.focused_mut() {
             if ws_idx != monitor.focused_workspace_idx() {
                 let previous_idx = monitor.focused_workspace_idx();
                 monitor.last_focused_workspace = Option::from(previous_idx);
@@ -1975,6 +1971,9 @@ impl WindowManager {
             }
             if changed_workspace {
                 let _in_place = crate::live_resize::InPlace::new();
+                if !self.is_paused {
+                    self.float_layer.prepare_restore(monitor);
+                }
                 monitor.update_focused_workspace(offset)?;
                 if shell_selection && window.is_miminized() {
                     WindowsApi::restore_window(window.hwnd);

@@ -77,12 +77,8 @@ impl Workspace {
                 }),
             });
         }
-        if columns
-            .iter()
-            .all(|c| !c.full && c.width.is_none() && c.tiles.len() == 1)
-        {
-            return None;
-        }
+        // Even an all-default strip can be panned: the focused column
+        // alone does not distinguish the left and right half of a viewport.
         serde_json::to_value(Strip {
             width,
             height,
@@ -91,6 +87,24 @@ impl Workspace {
             owners: self.scrolling_owners(),
         })
         .ok()
+    }
+
+    pub(crate) fn prune_restart_strip(
+        &self,
+        data: &mut serde_json::Value,
+        missing: &HashSet<isize>,
+    ) {
+        let Ok(mut strip) = serde_json::from_value::<Strip>(data.take()) else {
+            return;
+        };
+        let ids: HashSet<_> = self.container_ids().into_iter().collect();
+        strip.owners.retain(|(h, _)| !missing.contains(h));
+        strip.columns.retain_mut(|col| {
+            col.tiles.retain(|(id, _)| ids.contains(id));
+            !col.tiles.is_empty()
+        });
+        // The exact container order and all surviving PIDs are still checked on restore.
+        *data = serde_json::to_value(strip).unwrap_or_default();
     }
 
     pub(crate) fn restore_scrolling(&mut self, data: serde_json::Value) {
