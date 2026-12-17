@@ -422,6 +422,11 @@
       "format": "int32",
       "default": 50
     },
+    "float_always_on_top": {
+      "description": "Experimental. Pin floats and Scratchpad instead of dismissing the previously focused float.",
+      "type": ["boolean", "null"],
+      "default": false
+    },
     "hide_floats_on_alt_tab": {
       "description": "Minimize ordinary floats and park visible Scratchpad members on Alt+Tab from floating to tiling.",
       "type": ["boolean", "null"],

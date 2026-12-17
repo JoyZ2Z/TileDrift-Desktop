@@ -638,6 +638,9 @@ pub struct StaticConfig {
     /// Minimize source floats and park visible Scratchpad members when Alt+Tab returns to tiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_floats_on_alt_tab: Option<bool>,
+    /// Experimental: pin workspace floats and Scratchpad instead of dismissing on focus loss.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub float_always_on_top: Option<bool>,
     /// Identify applications which should be managed as floating windows
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floating_applications: Option<Vec<MatchingRule>>,
@@ -951,6 +954,7 @@ impl From<&WindowManager> for StaticConfig {
             manage_rules: None,
             scratchpad_rules: Some(crate::scratchpad::RULES.lock().clone()),
             hide_floats_on_alt_tab: Some(value.hide_floats_on_alt_tab),
+            float_always_on_top: Some(value.float_layer.enabled()),
             border_overflow_applications: None,
             tray_and_multi_window_applications: None,
             layered_applications: None,
@@ -1406,7 +1410,9 @@ impl StaticConfig {
             last_app_foreground: None,
             hide_floats_on_alt_tab: value.hide_floats_on_alt_tab.unwrap_or(true),
             scratchpad: Default::default(),
-            float_layer: Default::default(),
+            float_layer: crate::windows_api::float_layer::FloatLayer::new(
+                value.float_always_on_top.unwrap_or(false),
+            ),
         };
 
         #[allow(deprecated)]
@@ -1789,6 +1795,9 @@ impl StaticConfig {
             .unwrap_or_default();
         wm.resize_delta = value.resize_delta.unwrap_or(DEFAULT_RESIZE_DELTA);
         wm.hide_floats_on_alt_tab = value.hide_floats_on_alt_tab.unwrap_or(true);
+        wm.float_layer
+            .set_enabled(value.float_always_on_top.unwrap_or(false));
+        wm.sync_float_layer();
         wm.mouse_follows_focus = value
             .mouse_follows_focus
             .unwrap_or(DEFAULT_MOUSE_FOLLOWS_FOCUS);
@@ -2013,6 +2022,24 @@ mod tests {
 
     use crate::StaticConfig;
     use crate::WorkspaceConfig;
+
+    #[test]
+    fn float_pinning_requires_explicit_opt_in() {
+        let parse = |s| {
+            serde_json::from_str::<StaticConfig>(s)
+                .unwrap()
+                .float_always_on_top
+                .unwrap_or(false)
+        };
+        assert!(!parse("{}"));
+        assert!(!parse(r#"{"float_always_on_top":false}"#));
+        assert!(parse(r#"{"float_always_on_top":true}"#));
+        assert!(serde_json::from_str::<StaticConfig>(r#"{"float_always_on_top":"yes"}"#).is_err());
+        if let Some(path) = std::env::var_os("KOMODESK_TEST_PAD_CONFIG") {
+            let _ = serde_json::from_str::<StaticConfig>(&std::fs::read_to_string(path).unwrap())
+                .unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "this fails on github actions due to rate limiting changes introduced in may 2025"]

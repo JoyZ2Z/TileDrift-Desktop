@@ -1,4 +1,4 @@
-//! Keep managed floats and eligible popups in the native topmost band.
+//! Optional native topmost band. Disabled by default, including during slides.
 //! Windows can activate ordinary tiles without raising them over that band.
 //! Windows also owns the order between windows within the band.
 use super::{Rect, SetWindowPosition, WindowsApi};
@@ -204,6 +204,53 @@ fn shows_floats(ws: &Workspace, fullscreen: bool) -> bool {
     !fullscreen && ws.maximized_window.is_none() && ws.monocle_container.is_none()
 }
 
+// Some elevated installers expose neither a process path nor a standard dialog
+// frame. Use the HWND metadata only. A plain layered popup is not enough.
+fn setup_surface(style: Style, ex: Ex, class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    style.contains(Style::POPUP | Style::SYSMENU)
+        && !style.intersects(Style::CHILD | Style::THICKFRAME | Style::MAXIMIZEBOX)
+        && !ex.intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::TRANSPARENT | Ex::TOPMOST)
+        && (class.contains("installer") || class.contains("setup"))
+}
+
+fn setup_window(h: isize) -> bool {
+    let win = crate::Window::from(h);
+    matches!((win.style(), win.ex_style()), (Ok(s), Ok(ex))
+        if s.contains(Style::POPUP | Style::SYSMENU)
+            && win.class().is_ok_and(|class| setup_surface(s, ex, &class))
+            && !WindowsApi::has_owner(h) && visible(h))
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.left < b.left + b.right
+        && b.left < a.left + a.right
+        && a.top < b.top + b.bottom
+        && b.top < a.top + a.bottom
+}
+
+// Reorder only our own ordinary windows. Do not write properties, activate
+// or send positioning requests to the higher-integrity installer itself.
+fn yield_to_setup(ws: &Workspace, setup: isize) {
+    let Ok(bounds) = WindowsApi::window_rect(setup) else {
+        return;
+    };
+    for win in ws.windows_on_show() {
+        let h = win.hwnd;
+        if h != setup
+            && visible(h)
+            && !WindowsApi::has_owner(h)
+            && !WindowsApi::is_topmost(h)
+            && !crate::native_fullscreen::active(h)
+            && WindowsApi::window_rect(h).is_ok_and(|r| overlap(r, bounds))
+            && opens_above(h, setup)
+            && !WindowsApi::is_topmost(setup)
+        {
+            place_after(h, HWND(setup as *mut _));
+        }
+    }
+}
+
 fn visible_popup(h: isize, foreground: Option<isize>) -> bool {
     if !visible(h) {
         return false;
@@ -252,17 +299,46 @@ fn opens_above(popup: isize, foreground: isize) -> bool {
 
 #[derive(Default, Debug)]
 pub(crate) struct FloatLayer {
+    enabled: bool,
+    setup: Option<(isize, Popup)>,
     owned: HashSet<isize>,
     popups: HashMap<isize, Popup>,
 }
 
 impl FloatLayer {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.release_pins();
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.setup = None;
+        self.release_pins();
+    }
+
+    fn release_pins(&mut self) {
         self.owned.retain(|&h| !release(h));
         self.popups.clear();
     }
 
     pub(crate) fn forget_popup(&mut self, hwnd: isize) -> bool {
+        if self.setup.is_some_and(|(h, _)| h == hwnd) {
+            self.setup = None;
+            return true;
+        }
         self.popups.remove(&hwnd).is_some()
     }
 
@@ -274,7 +350,7 @@ impl FloatLayer {
         fullscreen: bool,
         participates: impl Fn(isize) -> bool,
     ) {
-        if !shows_floats(ws, fullscreen) {
+        if !self.enabled || self.setup.is_some() || !shows_floats(ws, fullscreen) {
             return;
         }
         self.promote(
@@ -304,6 +380,10 @@ impl FloatLayer {
     }
 
     fn sync(&mut self, wanted: &[isize]) {
+        if !self.enabled {
+            self.release_pins();
+            return;
+        }
         self.owned.retain(|&h| wanted.contains(&h) || !release(h));
         // Apply new floats first so a new popup enters above the floats.
         self.promote(wanted.iter().copied());
@@ -385,6 +465,49 @@ impl WindowManager {
             return;
         }
         if self.workspace_pan.is_some() {
+            return;
+        }
+
+        if let Some(h) = observed.filter(|&h| !self.known_hwnds.contains_key(&h) && setup_window(h))
+        {
+            let monitor = WindowsApi::monitor_from_window(h);
+            let pid = WindowsApi::window_thread_process_id(h).0;
+            if pid != 0
+                && let Some(m) = self.monitors.elements().iter().find(|m| m.id == monitor)
+            {
+                self.float_layer.setup = Some((
+                    h,
+                    Popup {
+                        pid,
+                        monitor,
+                        workspace: m.focused_workspace_idx(),
+                    },
+                ));
+            }
+        }
+        if let Some((h, anchor)) = self.float_layer.setup {
+            let current =
+                self.monitors.elements().iter().find(|m| {
+                    m.id == anchor.monitor && m.focused_workspace_idx() == anchor.workspace
+                });
+            if let Some(m) = current
+                && let Some(ws) = m.focused_workspace()
+                && WindowsApi::window_thread_process_id(h).0 == anchor.pid
+                && WindowsApi::monitor_from_window(h) == anchor.monitor
+                && setup_window(h)
+            {
+                self.float_layer.release_pins();
+                if shows_floats(ws, ws.protected_surface(m.size)) {
+                    yield_to_setup(ws, h);
+                }
+                return;
+            }
+            self.float_layer.setup = None;
+        }
+        if !self.float_layer.enabled() {
+            if !self.float_layer.owned.is_empty() {
+                self.float_layer.release_pins();
+            }
             return;
         }
 
@@ -512,6 +635,65 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_only_and_live_disable_releases_only_our_pins() {
+        let regular = HiddenWindow::new();
+        let native = HiddenWindow::new();
+        let mut ws = Workspace::default();
+        ws.floating_windows_mut()
+            .push_back(crate::Window::from(regular.id()));
+        let mut layer = FloatLayer::default();
+        assert!(position(native.id(), true));
+        layer.prepare_workspace(&ws, false, |_| panic!("default must not stage floats"));
+        layer.sync(&[regular.id(), native.id()]);
+        assert!(!marked(regular.id()) && !WindowsApi::is_topmost(regular.id()));
+        for _ in 0..6 {
+            layer.set_enabled(true);
+            layer.sync(&[regular.id(), native.id()]);
+            assert!(marked(regular.id()) && WindowsApi::is_topmost(regular.id()));
+            layer.set_enabled(false);
+            assert!(!marked(regular.id()) && !WindowsApi::is_topmost(regular.id()));
+            assert!(!marked(native.id()) && WindowsApi::is_topmost(native.id()));
+        }
+    }
+
+    #[test]
+    fn custom_installer_can_be_exposed_without_pinning_or_activating_it() {
+        let s = Style::from_bits_truncate(0x968a0000);
+        let ex = Ex::from_bits_truncate(0x00080000);
+        assert!(setup_surface(s, ex, "HUORONGINSTALLERWND"));
+        assert!(setup_surface(s, ex, "VendorSetupWindow"));
+        assert!(!setup_surface(s, ex, "Preview"));
+        assert!(!setup_surface(s, ex | Ex::NOACTIVATE, "VendorSetupWindow"));
+        assert!(!setup_surface(s | Style::THICKFRAME, ex, "SetupEditor"));
+        let setup = HiddenWindow::new();
+        let tile = HiddenWindow::new();
+        assert!(place_after(
+            tile.id(),
+            windows::Win32::UI::WindowsAndMessaging::HWND_TOP
+        ));
+        assert!(opens_above(tile.id(), setup.id()));
+        assert!(place_after(tile.id(), setup.0));
+        assert!(opens_above(setup.id(), tile.id()));
+        assert!(!WindowsApi::is_topmost(setup.id()));
+        assert!(!WindowsApi::is_window_visible(tile.id()));
+        assert!(!WindowsApi::is_window_visible(setup.id()));
+        let a = Rect {
+            left: 6,
+            top: 40,
+            right: 1549,
+            bottom: 995,
+        };
+        let b = Rect {
+            left: 442,
+            top: 319,
+            right: 676,
+            bottom: 436,
+        };
+        assert!(overlap(a, b));
+        assert!(!overlap(a, Rect { left: 1555, ..b }));
+    }
+
+    #[test]
     fn tiled_focus_cannot_overtake_a_prepared_float_on_commit_or_cancel() {
         use windows::Win32::UI::WindowsAndMessaging::HWND_TOP;
         let windows = std::array::from_fn(|_| HiddenWindow::new());
@@ -522,7 +704,7 @@ mod tests {
         for h in [float, skipped, native] {
             ws.floating_windows_mut().push_back(crate::Window::from(h));
         }
-        let mut layer = FloatLayer::default();
+        let mut layer = FloatLayer::new(true);
         assert!(position(native, true));
         layer.sync(&[source]);
         for _ in 0..8 {
@@ -563,7 +745,7 @@ mod tests {
         let mut ws = Workspace::default();
         ws.floating_windows_mut()
             .push_back(crate::Window::from(-81));
-        let mut layer = FloatLayer::default();
+        let mut layer = FloatLayer::new(true);
         let reject = |_| panic!("must not stage a covered float");
         layer.prepare_workspace(&ws, true, reject);
         ws.monocle_container = Some(crate::container::Container::default());

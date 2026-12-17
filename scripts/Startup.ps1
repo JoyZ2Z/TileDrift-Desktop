@@ -240,6 +240,9 @@ function Assert-DesktopPayload {
     if ($config.Contains('hide_floats_on_alt_tab') -and $config.hide_floats_on_alt_tab -isnot [bool]) {
         throw 'hide_floats_on_alt_tab must be true or false'
     }
+    if ($config.Contains('float_always_on_top') -and $config.float_always_on_top -isnot [bool]) {
+        throw 'float_always_on_top must be true or false'
+    }
     foreach ($rule in $config.scratchpad_rules) {
         if ($null -eq $rule -or $rule.Count -eq 0) { throw 'Empty Scratchpad rule' }
         foreach ($item in $rule) {

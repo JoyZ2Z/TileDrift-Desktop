@@ -15,7 +15,8 @@ komodesk doctor | paths                 Check local files or show their location
 komodesk keys [Alt+Q [Alt+B]]           Show or rebind a whkd chord
 komodesk motion [pill|hover|press [ms]] YASB timing (0..1000 ms)
 komodesk layout [alpha|gap|margin [n]]  Opacity (0..255) or padding (0..100)
-komodesk switch [on|off]                Hide floating windows on Alt+Tab to a tile
+komodesk topmost [on|off]               Pin floats (experimental) or minimize on blur (default)
+komodesk switch [on|off]                In pinned mode, hide floats on Alt+Tab to a tile
 komodesk pad [add|remove app.exe]       Automatic Scratchpad rules
 komodesk undo keys|layout|pad|pill|hover|press
 -Root <installation or repo>  -Json  -Apply
@@ -118,14 +119,16 @@ $paths=@{
 }
 if (!$Root -and $dirs.whkd) { $paths.keys=$dirs.whkd }
 if ($Command -eq 'paths') { Show-Result $paths; return }
-if ($Command -eq 'switch') {
+if ($Command -in 'switch','topmost') {
     $file=[IO.Path]::GetFullPath($paths.layout)
     $text=[IO.File]::ReadAllText($file)
-    $switches=[regex]::Matches($text,'"hide_floats_on_alt_tab"\s*:\s*(?<value>true|false)')
-    if ($switches.Count -ne 1) { throw 'Expected one hide_floats_on_alt_tab setting.' }
-    $toggle=$switches[0].Groups['value']
-    if (!$Name) { Show-Result ([pscustomobject]@{HideFloatsOnAltTab=($toggle.Value -eq 'true')}); return }
-    if ($Name -notin 'on','off' -or $Value) { throw 'Use switch on or switch off.' }
+    $setting=if ($Command -eq 'topmost') { 'float_always_on_top' } else { 'hide_floats_on_alt_tab' }
+    $key=if ($Command -eq 'topmost') { 'FloatAlwaysOnTop' } else { 'HideFloatsOnAltTab' }
+    $config=$text | ConvertFrom-Json -AsHashtable
+    $current=if ($config.Contains($setting)) { $config[$setting] } else { $Command -eq 'switch' }
+    if ($current -isnot [bool]) { throw "Expected boolean $setting." }
+    if (!$Name) { Show-Result ([pscustomobject]@{$key=$current}); return }
+    if ($Name -notin 'on','off' -or $Value) { throw "Use $Command on or $Command off." }
 }
 $groups=@{motion=@('pill','hover','press');layout=@('alpha','margin','gap')}
 if ($Command -eq 'doctor') {
@@ -150,7 +153,7 @@ if ($Command -in 'motion','layout' -and !$Value) {
     Show-Result @($rows)
     return
 }
-$target = if ($Command -eq 'switch') { 'layout' } elseif ($Command -eq 'undo') {
+$target = if ($Command -in 'switch','topmost') { 'layout' } elseif ($Command -eq 'undo') {
     if ($Value -or !$Name -or !$paths.ContainsKey($Name)) { throw 'Specify the file to undo. See komodesk help.' }
     $Name
 } elseif ($Command -eq 'motion' -and $Name -in $groups.motion) { $Name }
@@ -164,11 +167,18 @@ $historyDir=Join-Path $env:LOCALAPPDATA 'KomoDesk-History'
 $history=Join-Path $historyDir ((Get-Digest $encoding.GetBytes($file.ToUpperInvariant()))+'.json')
 $summary="$Command $Name $Value"
 switch ($Command) {
-    'switch' {
-        $toggle=([regex]::Match($text,'"hide_floats_on_alt_tab"\s*:\s*(?<value>true|false)')).Groups['value']
+    { $_ -in 'switch','topmost' } {
+        $hits=[regex]::Matches($text,('"'+$setting+'"\s*:\s*(?<value>true|false)'))
         $state=if ($Name -eq 'on') { 'true' } else { 'false' }
-        $next=$text.Remove($toggle.Index,$toggle.Length).Insert($toggle.Index,$state)
-        $summary="hide_floats_on_alt_tab $($toggle.Value) -> $state"
+        if ($hits.Count -eq 1 -and $config.Contains($setting)) {
+            $toggle=$hits[0].Groups['value']
+            $next=$text.Remove($toggle.Index,$toggle.Length).Insert($toggle.Index,$state)
+        } elseif (!$hits.Count -and !$config.Contains($setting) -and $config.Count) {
+            $nl=if ($text.Contains([char]13)) { [Environment]::NewLine } else { [string][char]10 }
+            $next=$text.Insert($text.IndexOf('{')+1,($nl+'  "'+$setting+'": '+$state+','))
+        } else { throw "Expected a unique boolean $setting." }
+        if (($next|ConvertFrom-Json -AsHashtable)[$setting] -ne ($Name -eq 'on')) { throw "Invalid edit for $setting." }
+        $summary="$setting $current -> $state"
     }
     keys {
         $keys=@(Get-Bindings $text)

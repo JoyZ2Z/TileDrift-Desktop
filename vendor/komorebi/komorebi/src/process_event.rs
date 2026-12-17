@@ -520,11 +520,6 @@ impl WindowManager {
         let previous_app = self.last_app_foreground;
         let explicit_switch =
             legacy_switcher_selection || (native_foreground && self.switcher_active);
-        if (native_foreground || legacy_switcher_selection)
-            && WindowsApi::foreground_window().ok() == Some(hwnd)
-        {
-            self.last_app_foreground = Some(hwnd);
-        }
         // A parked HWND is not a tile on its former workspace. Discard delayed
         // Show/Uncloak notifications; only an actual foreground selection recalls it.
         if legacy_switcher_selection {
@@ -644,6 +639,34 @@ impl WindowManager {
                 ));
         if switcher_selected {
             self.switcher_active = false;
+        }
+
+        // This must precede the switcher and unmanaged-window early returns.
+        // The target can be a second float or an elevated installer.
+        if (native_foreground
+            || legacy_switcher_selection
+            || (!self.float_layer.enabled()
+                && !self.switcher_active
+                && matches!(
+                    event,
+                    WindowManagerEvent::FocusChange(WinEvent::ObjectFocus, _)
+                )))
+            && WindowsApi::foreground_window().ok() == Some(hwnd)
+            && let Some(source) = self.float_losing_focus(hwnd)
+        {
+            let before = State::from(self.as_ref());
+            self.dismiss_source_floats(Some(hwnd), Some(source))?;
+            if before.has_been_modified(self.as_ref()) {
+                notify_subscribers(
+                    Notification {
+                        event: NotificationEvent::WindowManager(event),
+                        state: self.as_ref().into(),
+                    },
+                    true,
+                )?;
+                border_manager::send_notification(Some(hwnd));
+                transparency_manager::send_notification();
+            }
         }
 
         let dismiss_floats = explicit_switch
@@ -911,7 +934,7 @@ impl WindowManager {
         // We don't have From implemented for &mut WindowManager
         let initial_state = State::from(self.as_ref());
         if dismiss_floats {
-            self.dismiss_source_floats(hwnd)?;
+            self.dismiss_source_floats(Some(hwnd), None)?;
         }
         let mut reconciled_focus = false;
 

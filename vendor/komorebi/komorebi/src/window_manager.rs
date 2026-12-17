@@ -4016,6 +4016,7 @@ impl WindowManager {
 
         if self.focused_workspace_idx()? != idx {
             self.abort_pan_for_workspace_switch();
+            self.dismiss_departing_float()?;
             self.park_scratchpad(false)?;
             transition::remember_departure(
                 self.focused_workspace()?

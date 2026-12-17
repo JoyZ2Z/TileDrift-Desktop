@@ -20,6 +20,8 @@ try {
     $health=& $cli doctor -Json | ConvertFrom-Json
     if (!$health.OK -or $health.Keys -lt 1) { throw 'Missing bindings' }
     $paths=& $cli paths
+    if ((& $cli topmost).FloatAlwaysOnTop -ne $false) { throw 'Pinning must default off' }
+    Assert-Rejected { & $cli topmost yes -Apply } 'Use topmost'
     foreach ($case in @(
         @('keys','alt+q','alt+b','keys'),
         @('motion','press','152','press'),
@@ -30,7 +32,8 @@ try {
         @('layout','margin','8','layout'),
         @('pad','add','Test-Pad.exe','pad'),
         @('pad','remove','Weixin.exe','pad'),
-        @('switch','off',$null,'layout')
+        @('switch','off',$null,'layout'),
+        @('topmost','on',$null,'layout')
     )) {
         $cmd,$arg,$value,$target=$case
         $file=$paths[$target]
@@ -45,6 +48,13 @@ try {
     }
     Assert-Rejected { & $cli keys Alt+Q Shift+Alt+T -Apply } 'duplicate'
     Assert-Rejected { & $cli keys Alt+Q Alt+Z -Apply } 'Reserved'
+    $legacy=[IO.File]::ReadAllText($paths.layout) -replace '(?m)^\s*"float_always_on_top": false,',''
+    [IO.File]::WriteAllText($paths.layout,$legacy)
+    if ((& $cli topmost).FloatAlwaysOnTop -ne $false) { throw 'Legacy default must be off' }
+    $null=& $cli topmost on -Apply
+    if (!(& $cli topmost).FloatAlwaysOnTop -or !(& $cli switch).HideFloatsOnAltTab) { throw 'Independent settings' }
+    $null=& $cli topmost off -Apply
+    if ((& $cli topmost).FloatAlwaysOnTop -ne $false) { throw 'Disable pinning' }
     Assert-Rejected { & $cli keys Alt+Q Shift+Alt+Z -Apply } 'Reserved'
     Assert-Rejected { & $cli layout alpha 256 -Apply } 'integer'
     Assert-Rejected { & $cli motion pill -1 -Apply } 'integer'

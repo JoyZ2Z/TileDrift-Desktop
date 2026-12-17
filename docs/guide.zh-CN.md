@@ -46,7 +46,9 @@ cd tiledrift-desktop
 .\komodesk.ps1 pad                         # 当前规则
 .\komodesk.ps1 pad add Example.exe -Apply
 .\komodesk.ps1 pad remove Example.exe -Apply
-.\komodesk.ps1 switch off -Apply           # 关闭 Alt+Tab 浮窗自动收起
+.\komodesk.ps1 topmost on -Apply          # 实验性浮窗置顶
+.\komodesk.ps1 topmost off -Apply         # 恢复默认的失焦收起
+.\komodesk.ps1 switch off -Apply          # 仅在置顶模式下关闭 Alt+Tab 收起
 .\komodesk.ps1 switch on -Apply
 .\komodesk.ps1 undo layout -Apply
 ```
@@ -69,9 +71,9 @@ cd tiledrift-desktop
 
 从通知激活已有的平铺窗口或普通浮窗时，会切回它所属的工作区。最小化过的窗口也会按原来的位置恢复。后台刷新不会主动切区。归属按窗口判断，同一个程序的不同窗口可以分属不同工作区。
 
-普通浮窗属于所在工作区。点击平铺窗口可以把输入焦点交给它，浮窗仍叠在平铺窗口上面。切区时普通浮窗随原工作区隐藏，切回后恢复。全屏、最大化和 Monocle 优先。Komorebi 为当前工作区的可见浮窗临时开启 Windows 置顶。收起、跨区隐藏、转为平铺或正常退出时，会解除自己添加的置顶，保留应用原有的置顶设置。异常退出后，下次启动会尝试清理残留标记。
+默认关闭自动置顶（`float_always_on_top: false`）。用鼠标、快捷键或 Alt+Tab 把焦点交给另一扇窗口时，刚才的普通浮窗会最小化，灰色图标留在原工作区。刚才的 Scratchpad 成员会收起，单按左 Win 即可召回。打开主窗口所属的对话框、取消选择或取消切区不会触发收起。
 
-标准对话框和固定尺寸的安装向导弹窗可在显示时进入浮动层，无需先点击它们。Ditto 等其他弹窗取得焦点后可临时进入 Windows 的置顶层。带所属窗口的外部预览在显示时也可进入这一层。平铺窗口获得焦点时，已进入置顶层的浮窗和弹窗仍在它上方。浮窗之间的顺序由 Windows 管理，关闭或离开原工作区时解除 Komorebi 为弹窗添加的置顶。QuickLook 自己开启的「始终置顶」继续由它管理。
+开启实验选项后，当前工作区内的浮窗和可见的 Scratchpad 成员保持在平铺层之上。全屏、最大化和 Monocle 优先。关闭选项后只撤销 Komorebi 加上的置顶，保留应用本身的置顶。对于能识别的独立自绘安装窗，Komorebi 尝试让挡住它的受管窗口排到它后面。
 
 微信和 LX Music 的主窗口启动时会直接加入 Scratchpad 并保持展开。单按左 Win 收起，再按一次可在当前工作区召回。这些规则不会自动启动应用。
 
@@ -104,7 +106,7 @@ Win+1 和 Win+2 使用主键盘数字行，会替代系统启动任务栏前两�
 | 中间 | 普通浮窗 | 由分隔线区分，图标不叠加角标。最小化后仍在这一组，切到其他工作区时不显示。 |
 | 右侧青框 | Scratchpad | 可以跨工作区召唤，只有当前焦点成员高亮。点击图标可以单独叫出或收起。从浮窗通过 Alt+Tab 返回平铺时默认收起。三指纵滑、Alt+数字等普通切区操作仍会收起，取消手势则留在原区。 |
 
-收起的 Scratchpad 窗口在顶栏保留图标，从 Windows 原生 Alt+Tab 列表隐藏。展开后它可以参与 Alt+Tab。鼠标点击平铺窗口仍保留置顶。默认开启 `hide_floats_on_alt_tab`，使用 Alt+Tab 从浮窗切到平铺窗口时，原工作区的普通浮窗最小化，展开的 Scratchpad 成员收起。切到其他浮窗、切换两个平铺窗口或取消选择不触发。关闭该选项可保留原来的置顶行为。应用自身的全屏、最大化和 Monocle 仍优先。若应用拒绝隐藏，管理器保留 Cloak 并记录警告，此时系统切换器可能仍显示它。
+收起的 Scratchpad 成员保留顶栏图标，通常不出现在 Alt+Tab 列表里。只有开启置顶时，`hide_floats_on_alt_tab` 才单独控制从浮窗切回平铺窗口的行为。默认开启，切回平铺会最小化原工作区的所有普通浮窗、收起可见 Scratchpad 成员。关闭后 Alt+Tab 不再额外收起它们。
 
 ### 最小化与还原
 

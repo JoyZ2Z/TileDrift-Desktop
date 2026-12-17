@@ -32,7 +32,9 @@ Run the commands below in PowerShell 7 in the installed directory. The repositor
 .\komodesk.ps1 pad
 .\komodesk.ps1 pad add Example.exe -Apply
 .\komodesk.ps1 pad remove Example.exe -Apply
-.\komodesk.ps1 switch off -Apply          # Keep floats visible after Alt+Tab
+.\komodesk.ps1 topmost on -Apply         # Experimental pinning
+.\komodesk.ps1 topmost off -Apply        # Restore dismissal on focus loss
+.\komodesk.ps1 switch off -Apply         # Keep pinned floats visible after Alt+Tab
 .\komodesk.ps1 switch on -Apply
 .\komodesk.ps1 undo layout -Apply
 ```
@@ -59,7 +61,7 @@ Alt+Tab scrolls an offscreen column into view. Activating an existing tiled or f
 
 ## Floating windows and Scratchpad
 
-Regular floats stay above tiles on their own workspace. Windows orders the floating layer, including eligible dialogs, fixed-size setup windows and owned previews. Other pop-ups may join on focus. Fullscreen, maximized and Monocle windows take precedence. Komorebi releases its temporary topmost flags on hide, retiling or exit and attempts cleanup on restart. App-owned settings such as QuickLook's always-on-top remain under app control.
+Automatic pinning is off by default (`float_always_on_top: false`). Moving focus to another window by mouse, shortcut or Alt+Tab minimizes the previous workspace float or parks the previous Scratchpad member. Restore a float from its dimmed icon on its home workspace. Press left Win to recall Scratchpad. Owned dialogs and canceled workspace gestures leave the source in place.
 
 WeChat and LX Music main windows join Scratchpad on launch and stay visible. Rules do not start apps.
 
@@ -83,7 +85,9 @@ Win+2 leaves `scratchpad_rules` in the [configuration template](../templates/kom
 - **Middle** shows regular floats on this workspace, including minimized ones.
 - **Right** shows Scratchpad members in insertion order. Only the newly revealed icon bounces. Click to toggle a member. Hidden members retain icons and normally disappear from Alt+Tab.
 
-By default, `hide_floats_on_alt_tab` minimizes regular floats on the source workspace and hides Scratchpad when switching from a float to a tile. Clicking a tile, canceling or switching between two tiles or two floats does not trigger it. A completed workspace switch hides Scratchpad. If an app refuses to hide, it may remain in the Windows switcher despite cloaking.
+Experimental pinning keeps workspace floats and visible Scratchpad members above tiles. Fullscreen, maximized and Monocle windows take precedence. Disabling pinning releases only flags added by Komorebi. When a recognized custom installer appears, Komorebi tries to place overlapping managed windows behind it.
+
+In pinned mode only, `hide_floats_on_alt_tab` (default on) minimizes floats on the source workspace and hides Scratchpad when Alt+Tab returns from a float to a tile. Turn this setting off to leave pinned windows visible.
 
 Click a dimmed tile icon to restore its slot. In VST, minimizing the main window promotes the next tile temporarily. Restoration uses surviving neighbors if the layout changed. A clean restart tries to recover minimized windows and Scratchpad visibility in the same sign-in session.
 

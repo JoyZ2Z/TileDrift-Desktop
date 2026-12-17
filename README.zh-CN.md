@@ -74,7 +74,7 @@ cd tiledrift-desktop
 
 顶栏保持加入顺序，只有新展开的图标轻跳。切换时会先确认目标窗口可见，再收起旧窗口。暂时无法显示的成员会被跳过。Scratchpad 展开和收起时都会临时关闭该窗口的系统过渡动画，应用自己绘制的动画仍可能出现。
 
-微信和 LX Music 另有默认规则，启动时自动加入。从浮窗用 Alt+Tab 切回平铺窗口时，默认收起 Scratchpad 并最小化原工作区的普通浮窗。鼠标点回平铺窗口时，浮窗保持置顶。详见[浮窗、白名单与焦点规则](docs/guide.zh-CN.md#浮窗与-scratchpad)。
+微信和 LX Music 启动后自动加入 Scratchpad。切到其他窗口时，刚离开的普通浮窗会最小化，Scratchpad 成员会收起。[浮窗自动置顶](docs/guide.zh-CN.md#浮窗与-scratchpad)是实验选项，默认关闭。
 
 ## 自定义设置
 
