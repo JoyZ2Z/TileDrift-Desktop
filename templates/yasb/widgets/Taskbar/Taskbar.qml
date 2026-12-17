@@ -212,6 +212,14 @@ Item {
         ? withMinimizedTiles(tiledWorkspaceWindows, activeWorkspace.minimizedTiles, h => h) : []
     readonly property var viewportHwnds: new Set(workspaceModel.viewportHwnds)
 
+    // The transfer panel advertises its own taskbar button even when the WM
+    // ignores it. Apply the same narrow match to both native window feeds.
+    function transferPanel(window) {
+        return window.title === "Taskmaster"
+            && window.process?.toLowerCase() === "onecommander.exe"
+            && window.className?.startsWith("HwndWrapper[OneCommander;;")
+    }
+
     // Native window data can change several times while Komorebi switches workspaces.
     readonly property var availableButtons: {
         const pinned = []
@@ -231,7 +239,7 @@ Item {
             name: app.name,
             icon: app.icon,
             pinned: app.pinned,
-            windows: app.windows.filter(window => onDesk(window.hwnd, activeWorkspace?.index)
+            windows: app.windows.filter(window => !transferPanel(window) && onDesk(window.hwnd, activeWorkspace?.index)
                 && (window.minimized || !inactiveWorkspaceWindows.has(window.hwnd))).map(snapshot)
         })).filter(app => app.pinned || app.windows.length > 0)
         for (const app of visibleApps) {
@@ -245,7 +253,7 @@ Item {
         for (const app of allScreens.apps) {
             const additions = []
             for (const window of app.windows) {
-                if (!included.has(window.hwnd) && onDesk(window.hwnd, activeWorkspace?.index)
+                if (!included.has(window.hwnd) && !transferPanel(window) && onDesk(window.hwnd, activeWorkspace?.index)
                     && (window.minimized || retained.has(window.hwnd))) {
                     included.add(window.hwnd)
                     additions.push(snapshot(window))

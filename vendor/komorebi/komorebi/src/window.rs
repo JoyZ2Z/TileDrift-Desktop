@@ -1026,23 +1026,28 @@ impl Window {
 
         let rect = WindowsApi::window_rect(self.hwnd).unwrap_or_default();
 
-        if rect.right < MINIMUM_WIDTH.load(Ordering::SeqCst) {
+        if rect.right < MINIMUM_WIDTH.load(Ordering::SeqCst).max(2) {
             return Ok(false);
         }
 
         debug.has_minimum_width = true;
 
-        if rect.bottom < MINIMUM_HEIGHT.load(Ordering::SeqCst) {
+        if rect.bottom < MINIMUM_HEIGHT.load(Ordering::SeqCst).max(2) {
             return Ok(false);
         }
 
         debug.has_minimum_height = true;
 
-        if self.title().is_err() {
+        let Ok(title) = self.title() else {
+            return Ok(false);
+        };
+
+        debug.has_title = !title.trim().is_empty();
+        if !debug.has_title
+            && !matches!((self.style(), self.ex_style()), (Ok(s), Ok(ex)) if main_window_hint(s, ex))
+        {
             return Ok(false);
         }
-
-        debug.has_title = true;
 
         let is_cloaked = self.is_cloaked().unwrap_or_default();
 
@@ -1066,7 +1071,9 @@ impl Window {
             (true, _) |
             // If not allowing cloaked windows, we need to ensure the window is not cloaked
             (false, false) => {
-                if let (Ok(title), Ok(exe_name), Ok(class), Ok(path)) = (self.title(), self.exe(), self.class(), self.path()) {
+                if let (Ok(class), Ok(path)) = (self.class(), self.path()) {
+                    // Use the same process identity for both kinds of rule.
+                    let exe_name = path.rsplit('\\').next().unwrap_or_default().to_owned();
                     debug.title = Some(title.clone());
                     debug.exe_name = Some(exe_name.clone());
                     debug.class = Some(class.clone());
@@ -1113,6 +1120,257 @@ pub struct RuleDebug {
     pub matches_floating_applications: Option<MatchingRule>,
     pub matches_wsl2_gui: Option<String>,
     pub matches_no_titlebar: Option<MatchingRule>,
+}
+
+impl RuleDebug {
+    // Use the same decision for windows enumerated at startup and live Show.
+    pub(crate) fn prefers_float(&self) -> bool {
+        self.matches_floating_applications.is_some()
+            || (self.matches_managed_override.is_none()
+                && self
+                    .window_style
+                    .is_some_and(|s| !s.contains(WindowStyle::THICKFRAME)))
+    }
+
+    // Scratchpad remembers applications, not every transient surface that can
+    // be placed on a workspace. Keep a stronger signal for automatic enrollment.
+    pub(crate) fn main_window_hint(&self) -> bool {
+        matches!((self.window_style, self.extended_window_style), (Some(s), Some(ex))
+            if main_window_hint(s, ex))
+    }
+}
+
+fn main_window_hint(s: WindowStyle, ex: ExtendedWindowStyle) -> bool {
+    ex.contains(ExtendedWindowStyle::APPWINDOW)
+        || s.intersects(
+            WindowStyle::THICKFRAME | WindowStyle::MINIMIZEBOX | WindowStyle::MAXIMIZEBOX,
+        )
+}
+
+// A task-switchable application need not use the system frame. Reject helper
+// surfaces instead of requiring resize buttons or an explicit APPWINDOW bit.
+fn app_frame(
+    s: WindowStyle,
+    ex: ExtendedWindowStyle,
+    exe: &str,
+    class: &str,
+    titled: bool,
+    owned: bool,
+) -> bool {
+    use ExtendedWindowStyle as Ex;
+    use WindowStyle as Style;
+    if s.contains(Style::CHILD)
+        || ex.intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::DLGMODALFRAME | Ex::TRANSPARENT)
+        || (owned && !s.contains(Style::CAPTION))
+        || matches!(
+            class,
+            "#32768"
+                | "#32769"
+                | "#32770"
+                | "tooltips_class32"
+                | "SysShadow"
+                | "IME"
+                | "MSCTFIME UI"
+        )
+    {
+        return false;
+    }
+    let decorated = s.contains(Style::CAPTION) && ex.contains(Ex::WINDOWEDGE);
+    if !decorated && !crate::native_fullscreen::is_app_surface_candidate(exe, class) {
+        return false;
+    }
+    // Do not capture a click-through layer, a bare pinned overlay or an
+    // anonymous helper. Normal borderless windows can have just WS_POPUP.
+    let hint = main_window_hint(s, ex);
+    if !hint && (!titled || (ex.contains(Ex::TOPMOST) && !decorated)) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod app_frame_tests {
+    use super::{ExtendedWindowStyle as Ex, RuleDebug, WindowStyle as Style, app_frame};
+
+    #[test]
+    fn matches_switcher_filter_across_frame_variants() {
+        // All combinations of ordinary app frames and the four task-switcher
+        // exclusions in GlazeWM's Windows check_is_manageable.
+        let styles = [
+            Style::CAPTION,
+            Style::POPUP,
+            Style::THICKFRAME,
+            Style::MINIMIZEBOX,
+            Style::MAXIMIZEBOX,
+            Style::CHILD,
+        ];
+        let extended = [
+            Ex::APPWINDOW,
+            Ex::WINDOWEDGE,
+            Ex::LAYERED,
+            Ex::NOACTIVATE,
+            Ex::TOOLWINDOW,
+        ];
+        for bits in 0..4096 {
+            let mut s = Style::VISIBLE;
+            let mut ex = Ex::empty();
+            for (i, flag) in styles.iter().enumerate() {
+                if bits & (1 << i) != 0 {
+                    s |= *flag;
+                }
+            }
+            for (i, flag) in extended.iter().enumerate() {
+                if bits & (1 << (i + styles.len())) != 0 {
+                    ex |= *flag;
+                }
+            }
+            let owner = bits & 2048 != 0;
+            let expected = bits & (32 | 512 | 1024) == 0 && (!owner || bits & 1 != 0);
+            assert_eq!(
+                app_frame(s, ex, "App.exe", "Custom", true, owner),
+                expected,
+                "style={s:?} ex={ex:?} owner={owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_frame_or_caption_buttons_required_for_named_apps() {
+        for s in [Style::VISIBLE, Style::VISIBLE | Style::POPUP] {
+            assert!(app_frame(s, Ex::empty(), "App.exe", "Custom", true, false));
+            assert!(app_frame(s, Ex::LAYERED, "App.exe", "Custom", true, false));
+            assert!(!app_frame(
+                s,
+                Ex::empty(),
+                "App.exe",
+                "Custom",
+                false,
+                false
+            ));
+            assert!(app_frame(
+                s,
+                Ex::APPWINDOW,
+                "App.exe",
+                "Custom",
+                false,
+                false
+            ));
+            assert!(app_frame(
+                s | Style::THICKFRAME,
+                Ex::empty(),
+                "App.exe",
+                "Custom",
+                false,
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn reject_shell_popups_and_pinned_overlays() {
+        let popup = Style::VISIBLE | Style::POPUP;
+        for ex in [
+            Ex::NOACTIVATE,
+            Ex::TOOLWINDOW,
+            Ex::TRANSPARENT,
+            Ex::DLGMODALFRAME,
+        ] {
+            assert!(!app_frame(
+                popup,
+                Ex::APPWINDOW | ex,
+                "App.exe",
+                "Custom",
+                true,
+                false
+            ));
+        }
+        for class in [
+            "#32770",
+            "#32768",
+            "WorkerW",
+            "tooltips_class32",
+            "SysShadow",
+        ] {
+            assert!(!app_frame(
+                popup,
+                Ex::APPWINDOW,
+                "App.exe",
+                class,
+                true,
+                false
+            ));
+        }
+        assert!(!app_frame(
+            popup,
+            Ex::TOPMOST,
+            "App.exe",
+            "Overlay",
+            true,
+            false
+        ));
+        assert!(!app_frame(
+            popup,
+            Ex::empty(),
+            "ShellExperienceHost.exe",
+            "Custom",
+            true,
+            false
+        ));
+        assert!(app_frame(
+            Style::OVERLAPPEDWINDOW,
+            Ex::WINDOWEDGE,
+            "explorer.exe",
+            "CabinetWClass",
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn fixed_size_apps_float_without_becoming_scratchpad_candidates() {
+        let mut info = RuleDebug {
+            window_style: Some(Style::VISIBLE | Style::POPUP),
+            extended_window_style: Some(Ex::empty()),
+            ..Default::default()
+        };
+        assert!(info.prefers_float());
+        assert!(!info.main_window_hint());
+        info.window_style = Some(Style::VISIBLE | Style::THICKFRAME);
+        assert!(!info.prefers_float());
+        assert!(info.main_window_hint());
+    }
+
+    #[test]
+    fn hidden_custom_windows_can_leave_but_not_enter_the_workspace() {
+        for ex in [Ex::empty(), Ex::LAYERED] {
+            for (visible, cleanup, expected) in [
+                (true, false, true),
+                (false, false, false),
+                (false, true, true),
+            ] {
+                let mut info = RuleDebug {
+                    allow_cloaked: cleanup,
+                    ..Default::default()
+                };
+                let mut style = Style::POPUP;
+                style.set(Style::VISIBLE, visible);
+                assert_eq!(
+                    super::window_is_eligible(
+                        -1,
+                        &"Document".into(),
+                        &"Sample.exe".into(),
+                        &"Custom".into(),
+                        r"C:\Sample.exe",
+                        &style,
+                        &ex,
+                        None,
+                        &mut info,
+                    ),
+                    expected
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1262,42 +1520,44 @@ fn window_is_eligible(
         }
     }
 
-    // Slideshow and video surfaces may be separate borderless top-level windows.
-    // Explicit ignore rules and permanent shell exclusions above remain authoritative.
-    if (!style.contains(WindowStyle::CAPTION)
-        || !ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))
+    if managed_override {
+        return true;
+    }
+    if !style.contains(WindowStyle::VISIBLE) && !debug.allow_cloaked {
+        return false;
+    }
+    // Keep the original fullscreen path for presentations. Ordinary layered
+    // apps own their opacity (transparency_manager::begin leaves it intact).
+    let layered_ok = allow_layered || !ex_style.contains(ExtendedWindowStyle::LAYERED);
+    if layered_ok
         && !style.contains(WindowStyle::CHILD)
         && !ex_style.intersects(
             ExtendedWindowStyle::NOACTIVATE
                 | ExtendedWindowStyle::TOOLWINDOW
                 | ExtendedWindowStyle::DLGMODALFRAME,
         )
-        && (allow_layered || !ex_style.contains(ExtendedWindowStyle::LAYERED))
-        && crate::native_fullscreen::app_surface(hwnd, exe_name, class)
+        && (allow_wsl2_gui
+            || allow_titlebar_removed
+            || ((!style.contains(WindowStyle::CAPTION)
+                || !ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))
+                && crate::native_fullscreen::app_surface(hwnd, exe_name, class)))
     {
         return true;
     }
 
-    if (allow_wsl2_gui || allow_titlebar_removed || style.contains(WindowStyle::CAPTION) && ex_style.contains(ExtendedWindowStyle::WINDOWEDGE))
-        && !ex_style.contains(ExtendedWindowStyle::DLGMODALFRAME)
-        // Get a lot of dupe events coming through that make the redrawing go crazy
-        // on FocusChange events if I don't filter out this one. But, if we are
-        // allowing a specific layered window on the whitelist (like Steam), it should
-        // pass this check
-        && (allow_layered || !ex_style.contains(ExtendedWindowStyle::LAYERED))
-        || managed_override
-    {
-        return true;
-    } else if let Some(event) = event {
-        tracing::debug!(
-            "ignoring (exe: {}, title: {}, event: {})",
-            exe_name,
-            title,
-            event
-        );
+    // A workspace float can acquire TOPMOST from our own float layer.
+    let mut ex = *ex_style;
+    if ex.contains(ExtendedWindowStyle::TOPMOST) && crate::windows_api::float_layer::marked(hwnd) {
+        ex.remove(ExtendedWindowStyle::TOPMOST);
     }
-
-    false
+    app_frame(
+        *style,
+        ex,
+        exe_name,
+        class,
+        !title.trim().is_empty(),
+        !style.contains(WindowStyle::CAPTION) && WindowsApi::has_owner(hwnd),
+    )
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]

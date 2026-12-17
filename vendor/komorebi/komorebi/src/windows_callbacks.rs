@@ -1,7 +1,4 @@
-use std::collections::VecDeque;
-
 use crate::border_manager;
-use crate::container::Container;
 use crate::core::Rect;
 use crate::window::RuleDebug;
 use crate::window::Window;
@@ -43,7 +40,7 @@ pub extern "system" fn enum_monitor_rects(
 }
 
 pub extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let containers = unsafe { &mut *(lparam.0 as *mut VecDeque<Container>) };
+    let windows = unsafe { &mut *(lparam.0 as *mut Vec<(Window, bool)>) };
 
     let is_visible = WindowsApi::is_window_visible(hwnd.0 as isize);
     let is_window = WindowsApi::is_window(hwnd.0 as isize);
@@ -53,16 +50,16 @@ pub extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if is_visible && is_window && !is_minimized {
         let window = Window::from(hwnd);
 
-        if let Ok(should_manage) = window.should_manage(None, &mut RuleDebug::default())
+        let mut info = RuleDebug::default();
+        if let Ok(should_manage) = window.should_manage(None, &mut info)
             && should_manage
         {
-            if is_maximized && !crate::native_fullscreen::active(window.hwnd) {
+            let fullscreen = crate::native_fullscreen::active(window.hwnd);
+            if is_maximized && !fullscreen {
                 WindowsApi::restore_window(window.hwnd);
             }
 
-            let mut container = Container::default();
-            container.windows_mut().push_back(window);
-            containers.push_back(container);
+            windows.push((window, info.prefers_float() || fullscreen));
         }
     }
 

@@ -157,7 +157,7 @@ pub(crate) fn app_surface(hwnd: isize, exe: &str, class: &str) -> bool {
         && active(hwnd)
 }
 
-fn is_app_surface_candidate(exe: &str, class: &str) -> bool {
+pub(crate) fn is_app_surface_candidate(exe: &str, class: &str) -> bool {
     !matches!(
         class,
         "Progman"

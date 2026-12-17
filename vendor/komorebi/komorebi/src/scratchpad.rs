@@ -112,16 +112,23 @@ fn remember(app: Option<RememberedApp>, add: bool) -> color_eyre::Result<()> {
 }
 
 fn main_surface(info: &RuleDebug) -> bool {
+    let (Some(style), Some(ex), Some(class)) =
+        (info.window_style, info.extended_window_style, info.class.as_deref())
+    else {
+        return false;
+    };
     info.should_manage
-        && info.class.as_deref() != Some("#32770")
-        && info
-            .window_style
-            .as_ref()
-            .is_some_and(|s| !s.contains(Style::CHILD))
-        && info
-            .extended_window_style
-            .as_ref()
-            .is_some_and(|s| !s.intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::DLGMODALFRAME))
+        && (info.main_window_hint() || info.matches_managed_override.is_some())
+        && !style.contains(Style::CHILD)
+        && !ex.intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::DLGMODALFRAME)
+        && !crate::windows_api::float_layer::dialog_surface(style, ex, class)
+}
+
+// A saved member predates any newly configured exclusions. Only a positive
+// rule match can drop it here: a parked or minimized HWND may fail unrelated
+// visibility and size checks during startup.
+fn excluded_on_resume(info: &RuleDebug) -> bool {
+    info.matches_ignore_identifier.is_some() && info.matches_managed_override.is_none()
 }
 
 fn rule_matches(info: &RuleDebug) -> bool {
@@ -535,6 +542,14 @@ impl WindowManager {
                 || win.exe().as_ref().ok() != Some(&e.exe)
                 || WindowsApi::has_owner(h)
             {
+                continue;
+            }
+            let mut info = RuleDebug::default();
+            let _ = win.should_manage(None, &mut info);
+            if excluded_on_resume(&info) {
+                for ws in state.monitors.elements_mut().iter_mut().flat_map(|m| m.workspaces_mut()) {
+                    detach_float(ws, h);
+                }
                 continue;
             }
             let mut desks = state
@@ -1166,6 +1181,36 @@ mod tests {
         info.extended_window_style = Some(Ex::empty());
         info.class = Some("#32770".into());
         assert!(!main_surface(&info));
+        info.class = Some("Wizard".into());
+        info.window_style = Some(Style::POPUP | Style::CAPTION);
+        assert!(!main_surface(&info));
+    }
+
+    #[test]
+    fn taskmaster_is_excluded_without_losing_the_remembered_file_manager() {
+        let config = crate::static_config::StaticConfig::read_raw(include_str!(
+            "../../../../templates/komorebi/komorebi.json"
+        )).unwrap();
+        let rules = config.ignore_rules.unwrap();
+        let regex = std::collections::HashMap::new();
+        let class = "HwndWrapper[OneCommander;;panel]";
+        let exe = "OneCommander.exe";
+        assert_eq!(
+            RememberedApp::new(exe, class),
+            RememberedApp::new(exe, "HwndWrapper[OneCommander;;main]")
+        );
+        let hit = |title: &str, exe: &str, class: &str| {
+            should_act(title, exe, class, "", &rules, &regex)
+        };
+        let mut info = RuleDebug::default();
+        assert!(!excluded_on_resume(&info));
+        info.matches_ignore_identifier = hit("Taskmaster", exe, class);
+        assert!(excluded_on_resume(&info));
+        info.matches_managed_override = info.matches_ignore_identifier.clone();
+        assert!(!excluded_on_resume(&info));
+        assert!(hit("Downloads", exe, class).is_none());
+        assert!(hit("Taskmaster", "Other.exe", class).is_none());
+        assert!(hit("Taskmaster", exe, "OtherClass").is_none());
     }
 
     #[test]

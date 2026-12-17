@@ -58,6 +58,15 @@ Item {
         owners=owners.concat([[94,1]])
         presentButtons()
     }
+    function transferRows(): string {
+        const panel = {hwnd:31, title:"Taskmaster", process:"OneCommander.exe",
+                       className:"HwndWrapper[OneCommander;;panel]", minimized:false}
+        const main = Object.assign({},panel,{hwnd:99,title:"Downloads",className:"HwndWrapper[OneCommander;;main]"})
+        const unrelated = Object.assign({},panel,{hwnd:33,process:"Other.exe"})
+        raw = [{id:"files",windows:[panel,main]}, {id:"other",windows:[unrelated]}]
+        allScreens.apps = [{id:"files",windows:[Object.assign({},panel,{hwnd:32,minimized:true})]}]
+        return availableButtons.map(b => b.windows[0].hwnd).sort().join(",")
+    }
     function loneTile(action) {
         workspaceModel.desk=1
         targetIds=action===1?[]:[3]
@@ -122,6 +131,11 @@ Item {
 c=QQmlComponent(e)
 c.setData(src.encode(),QUrl())
 assert c.isReady(),c.errorString()
+o=c.create()
+result=o.transferRows()
+assert result=="33,99",result
+o.deleteLater()
+print("Transfer panel excluded from both feeds, main and unrelated windows retained")
 bad=[]
 for i in range(5):
  o=c.create()

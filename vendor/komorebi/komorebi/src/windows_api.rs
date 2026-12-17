@@ -4,7 +4,6 @@ use color_eyre::eyre::OptionExt;
 use color_eyre::eyre::bail;
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::convert::TryFrom;
 use std::mem::size_of;
 use std::path::Path;
@@ -455,37 +454,34 @@ impl WindowsApi {
     }
 
     pub fn load_workspace_information(monitors: &mut Ring<Monitor>) -> eyre::Result<()> {
-        for monitor in monitors.elements_mut() {
-            let monitor_name = monitor.name.clone();
-            if let Some(workspace) = monitor.workspaces_mut().front_mut() {
-                // EnumWindows will enumerate through windows on all monitors
-                Self::enum_windows(
-                    Some(windows_callbacks::enum_window),
-                    workspace.containers_mut() as *mut VecDeque<Container> as isize,
-                )?;
-
-                // Ensure that the resize_dimensions Vec length matches the number of containers for
-                // the potential later calls to workspace.remove_window later in this fn
-                let len = workspace.containers().len();
-                workspace.resize_dimensions.resize(len, None);
-
-                // We have to prune each monitor's primary workspace of undesired windows here
-                let mut windows_on_other_monitors = vec![];
-
-                for container in workspace.containers_mut() {
-                    for window in container.windows() {
-                        if Self::monitor_name_from_window(window.hwnd)? != monitor_name {
-                            windows_on_other_monitors.push(window.hwnd);
-                        }
-                    }
-                }
-
-                for hwnd in windows_on_other_monitors {
-                    workspace.remove_window(hwnd)?;
-                }
+        // EnumWindows covers every monitor. Classify each HWND once and keep
+        // the same tile/float decision that a later Show event would make.
+        let mut windows: Vec<(Window, bool)> = Vec::new();
+        Self::enum_windows(
+            Some(windows_callbacks::enum_window),
+            &mut windows as *mut Vec<(Window, bool)> as isize,
+        )?;
+        for (window, floating) in windows {
+            let Ok(name) = Self::monitor_name_from_window(window.hwnd) else {
+                continue; // A short-lived popup can disappear during enumeration.
+            };
+            let Some(workspace) = monitors
+                .elements_mut()
+                .iter_mut()
+                .find(|m| m.name == name)
+                .and_then(|m| m.workspaces_mut().front_mut())
+            else {
+                continue;
+            };
+            if floating {
+                workspace.floating_windows_mut().push_back(window);
+            } else {
+                let mut container = Container::default();
+                container.windows_mut().push_back(window);
+                workspace.containers_mut().push_back(container);
+                workspace.resize_dimensions.push(None);
             }
         }
-
         Ok(())
     }
 
@@ -1399,13 +1395,16 @@ impl WindowsApi {
 
     pub fn window_text_w(hwnd: isize) -> eyre::Result<String> {
         let mut text: [u16; 512] = [0; 512];
-        match WindowsResult::from(unsafe { GetWindowTextW(HWND(as_ptr!(hwnd)), &mut text) }) {
-            WindowsResult::Ok(len) => {
-                let length = usize::try_from(len)?;
-                Ok(String::from_utf16(&text[..length])?)
-            }
-            WindowsResult::Err(error) => Err(error),
+        // An empty caption is valid. Do not interpret a stale last error as a
+        // failed read on a custom frame.
+        let len = unsafe {
+            SetLastError(WIN32_ERROR(0));
+            GetWindowTextW(HWND(as_ptr!(hwnd)), &mut text)
+        };
+        if len == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
+            return Err(std::io::Error::last_os_error().into());
         }
+        Ok(String::from_utf16(&text[..usize::try_from(len)?])?)
     }
 
     fn open_process(

@@ -3,6 +3,10 @@
   "app_specific_configuration_path": "@@KOMO_PROFILE@@/applications.json",
   "manage_rules": [
     [
+      {"kind":"Exe","id":"SmartConnect.exe","matching_strategy":"Equals"},
+      {"kind":"Class","id":"ReadyFor_{","matching_strategy":"StartsWith"}
+    ],
+    [
       {
         "kind": "Exe",
         "id": "lx-music-desktop.exe",
@@ -51,6 +55,11 @@
     ]
   ],
   "ignore_rules": [
+    [
+      {"kind":"Exe","id":"OneCommander.exe","matching_strategy":"Equals"},
+      {"kind":"Class","id":"HwndWrapper[OneCommander;;","matching_strategy":"StartsWith"},
+      {"kind":"Title","id":"Taskmaster","matching_strategy":"Equals"}
+    ],
     {
       "kind": "Exe",
       "id": "SLDWORKS.exe",
@@ -87,6 +96,10 @@
     ]
   ],
   "tray_and_multi_window_applications": [
+    [
+      {"kind":"Exe","id":"SmartConnect.exe","matching_strategy":"Equals"},
+      {"kind":"Class","id":"ReadyFor_{","matching_strategy":"StartsWith"}
+    ],
     [
       {
         "kind": "Exe",

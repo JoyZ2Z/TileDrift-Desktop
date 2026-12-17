@@ -75,6 +75,35 @@ use crate::winevent_listener;
 use crate::workspace::Workspace;
 use crate::workspace::WorkspaceLayer;
 
+fn startup_additions(
+    monitor: &Monitor,
+    saved: &Ring<Monitor>,
+    parked: &[isize],
+) -> Vec<(Window, bool)> {
+    monitor
+        .workspaces()
+        .iter()
+        .flat_map(|ws| {
+            ws.containers()
+                .iter()
+                .flat_map(|container| container.windows())
+                .map(|window| (*window, false))
+                .chain(ws.floating_windows().iter().map(|window| (*window, true)))
+        })
+        .filter(|(window, _)| {
+            !parked.contains(&window.hwnd)
+                && !saved
+                    .elements()
+                    .iter()
+                    .flat_map(|m| m.workspaces())
+                    .any(|ws| {
+                        ws.contains_window(window.hwnd)
+                            || ws.minimized_origins.contains_key(&window.hwnd)
+                    })
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct WindowManager {
     pub monitors: Ring<Monitor>,
@@ -255,24 +284,7 @@ impl WindowManager {
                     // Startup has already enumerated visible windows. A saved session
                     // is authoritative for saved HWNDs, not for apps opened since then.
                     let new_windows = if at_startup {
-                        monitor
-                            .workspaces()
-                            .iter()
-                            .flat_map(|workspace| workspace.containers())
-                            .flat_map(|container| container.windows())
-                            .filter(|window| {
-                                !parked.contains(&window.hwnd)
-                                    && !state.monitors.elements().iter().any(|saved_monitor| {
-                                        saved_monitor.workspaces().iter().any(|workspace| {
-                                            workspace.contains_window(window.hwnd)
-                                                || workspace
-                                                    .minimized_origins
-                                                    .contains_key(&window.hwnd)
-                                        })
-                                    })
-                            })
-                            .copied()
-                            .collect::<Vec<_>>()
+                        startup_additions(monitor, &state.monitors, &parked)
                     } else {
                         Vec::new()
                     };
@@ -316,8 +328,12 @@ impl WindowManager {
                     }
                     if let Some(workspace) = monitor.workspaces_mut().get_mut(focused_workspace) {
                         let selected = workspace.focused_container().map(|c| c.id.clone());
-                        for window in new_windows {
-                            workspace.new_container_for_window(window);
+                        for (window, floating) in new_windows {
+                            if floating {
+                                workspace.floating_windows_mut().push_back(window);
+                            } else {
+                                workspace.new_container_for_window(window);
+                            }
                         }
                         if let Some(id) = selected
                             && let Some(index) =
@@ -4285,6 +4301,42 @@ mod tests {
                 socket_path: Some(socket_path),
             },
         )
+    }
+
+    #[test]
+    fn startup_retains_new_floats_but_never_duplicates_saved_windows() {
+        let make = || {
+            monitor::new(
+                1,
+                Rect::default(),
+                Rect::default(),
+                "Test".into(),
+                "Device".into(),
+                "Id".into(),
+                None,
+            )
+        };
+        let mut current = make();
+        let ws = &mut current.workspaces_mut()[0];
+        let mut tile = Container::default();
+        tile.add_window(Window::from(-1));
+        ws.containers_mut().push_back(tile);
+        for id in -5..=-2 {
+            ws.floating_windows_mut().push_back(Window::from(id));
+        }
+        let mut old = make();
+        let mut other = Workspace::default();
+        other.floating_windows_mut().push_back(Window::from(-3));
+        other
+            .minimized_origins
+            .insert(-4, crate::workspace::MinimizedOrigin::Floating);
+        old.workspaces_mut().push_back(other);
+        let mut saved = Ring::default();
+        saved.elements_mut().push_back(old);
+        assert_eq!(
+            startup_additions(&current, &saved, &[-5]),
+            vec![(Window::from(-1), false), (Window::from(-2), true)]
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ const MARK: PCWSTR = w!("KomoDesk.ManagedFloat.v1");
 
 const PARK: PCWSTR = w!("KomoDesk.ParkedFloat.v1");
 
-fn marked(h: isize) -> bool {
+pub(crate) fn marked(h: isize) -> bool {
     tagged(h, MARK)
 }
 

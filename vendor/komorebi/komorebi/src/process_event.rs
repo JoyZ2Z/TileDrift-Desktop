@@ -12,7 +12,6 @@ use crate::core::WindowContainerBehaviour;
 
 use crate::CURRENT_VIRTUAL_DESKTOP;
 use crate::DefaultLayout;
-use crate::FLOATING_APPLICATIONS;
 use crate::HIDDEN_HWNDS;
 use crate::Layout;
 use crate::Notification;
@@ -1000,7 +999,7 @@ impl WindowManager {
             reconciled_focus = true;
         }
 
-        // Tray applications sometimes publish Show before their main window has
+        // Applications sometimes publish Show before their main window has
         // a usable frame. Retry admission on genuine activation, never on a
         // background focus notification or for a window with an existing home.
         if native_foreground
@@ -1009,10 +1008,11 @@ impl WindowManager {
             && known_owner.is_none()
             && self.minimized_window_origin(hwnd).is_none()
             && WindowsApi::foreground_window().ok() == Some(hwnd)
-            && self
-                .scratchpad
-                .candidate(event.window(), &rule_debug)
-                .is_some()
+            && !self.scratchpad.contains(hwnd)
+            && rule_debug.should_manage
+            && event.window().is_visible()
+            && !event.window().is_miminized()
+            && !WindowsApi::has_owner(hwnd)
         {
             event = WindowManagerEvent::Show(WinEvent::ObjectShow, event.window());
         }
@@ -1349,29 +1349,7 @@ impl WindowManager {
                                 workspace.layer = WorkspaceLayer::Tiling;
                                 self.update_focused_workspace(false, false)?;
                             } else {
-                                let floating_applications = FLOATING_APPLICATIONS.lock();
-                                let mut should_float = false;
-
-                                if !floating_applications.is_empty() {
-                                    let regex_identifiers = REGEX_IDENTIFIERS.lock();
-
-                                    if let (Ok(title), Ok(exe_name), Ok(class), Ok(path)) = (
-                                        window.title(),
-                                        window.exe(),
-                                        window.class(),
-                                        window.path(),
-                                    ) {
-                                        should_float = should_act(
-                                            &title,
-                                            &exe_name,
-                                            &class,
-                                            &path,
-                                            &floating_applications,
-                                            &regex_identifiers,
-                                        )
-                                        .is_some();
-                                    }
-                                }
+                                let should_float = rule_debug.prefers_float();
 
                                 let fullscreen = crate::native_fullscreen::active(window.hwnd);
                                 // A new borderless presentation is an overlay on this
