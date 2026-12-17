@@ -521,14 +521,21 @@ $!+z::MinimizePair.press(true)
 ; never needs a second, synthetic Win release. L0 collects no text.
 class LeftWinTap {
     static guard := 0
-    static start() {
+    static start(physical) {
+        ; A program can send Win+A as one batch. The A may already be up
+        ; before the watch starts. Only arm and mask a physical Left Win.
+        if !physical {
+            this.cancel()
+            return false
+        }
         if this.guard
-            return
+            return true
         watch := InputHook("V L0 I1 T0.55")
         watch.KeyOpt("{All}", "E")
-        watch.KeyOpt("{LWin}", "-E")
+        watch.KeyOpt("{LWin}{vkE8}", "-E")
         this.guard := watch
         watch.Start()
+        return true
     }
     static cancel() {
         ; Keep the cancelled press latched until key-up. Key repeat after
@@ -551,9 +558,10 @@ class LeftWinTap {
 ; lookup or IPC. SendEvent leaves the keyboard hook installed throughout.
 ~*LWin:: {
     Critical
+    if !LeftWinTap.start(GetKeyState("LWin","P"))
+        return
     SendEvent "{Blind}{vkE8}"
     MinimizePair.clear()
-    LeftWinTap.start()
     if GetKeyState("Alt","P") || GetKeyState("Control","P") || GetKeyState("Shift","P") || GetKeyState("RWin","P")
         LeftWinTap.cancel()
 }
