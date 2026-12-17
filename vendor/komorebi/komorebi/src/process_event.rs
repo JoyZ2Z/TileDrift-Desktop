@@ -641,40 +641,19 @@ impl WindowManager {
             self.switcher_active = false;
         }
 
-        // This must precede the switcher and unmanaged-window early returns.
-        // The target can be a second float or an elevated installer.
-        if (native_foreground
-            || legacy_switcher_selection
-            || (!self.float_layer.enabled()
-                && !self.switcher_active
-                && matches!(
-                    event,
-                    WindowManagerEvent::FocusChange(WinEvent::ObjectFocus, _)
-                )))
-            && WindowsApi::foreground_window().ok() == Some(hwnd)
-            && let Some(source) = self.float_losing_focus(hwnd)
-        {
-            let before = State::from(self.as_ref());
-            self.dismiss_source_floats(Some(hwnd), Some(source))?;
-            if before.has_been_modified(self.as_ref()) {
-                notify_subscribers(
-                    Notification {
-                        event: NotificationEvent::WindowManager(event),
-                        state: self.as_ref().into(),
-                    },
-                    true,
-                )?;
-                border_manager::send_notification(Some(hwnd));
-                transparency_manager::send_notification();
-            }
+        // A control receiving OBJECT_FOCUS is not a change of foreground window.
+        // Use the same group action for a native activation and a switcher commit.
+        let committed = (native_foreground || legacy_switcher_selection)
+            && WindowsApi::foreground_window().ok() == Some(hwnd);
+        if committed {
+            self.last_app_foreground = Some(hwnd);
         }
-
-        let dismiss_floats = explicit_switch
-            && switcher_selected
+        let dismiss_floats = committed
             && self.returning_to_tile(
                 previous_app,
                 hwnd,
                 known_owner.or_else(|| self.minimized_window_origin(hwnd)),
+                explicit_switch && switcher_selected,
             );
         let mut scroll_current_workspace = false;
         let switcher_target = if switcher_selected {
@@ -934,7 +913,7 @@ impl WindowManager {
         // We don't have From implemented for &mut WindowManager
         let initial_state = State::from(self.as_ref());
         if dismiss_floats {
-            self.dismiss_source_floats(Some(hwnd), None)?;
+            self.dismiss_source_floats(hwnd)?;
         }
         let mut reconciled_focus = false;
 

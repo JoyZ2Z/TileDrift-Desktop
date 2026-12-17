@@ -423,7 +423,7 @@
       "default": 50
     },
     "float_always_on_top": {
-      "description": "Experimental. Pin floats and Scratchpad instead of dismissing the previously focused float.",
+      "description": "Experimental. Pin floats and Scratchpad above tiles when a tile takes focus.",
       "type": ["boolean", "null"],
       "default": false
     },

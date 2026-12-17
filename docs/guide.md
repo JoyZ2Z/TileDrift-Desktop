@@ -33,7 +33,7 @@ Run the commands below in PowerShell 7 in the installed directory. The repositor
 .\komodesk.ps1 pad add Example.exe -Apply
 .\komodesk.ps1 pad remove Example.exe -Apply
 .\komodesk.ps1 topmost on -Apply         # Experimental pinning
-.\komodesk.ps1 topmost off -Apply        # Restore dismissal on focus loss
+.\komodesk.ps1 topmost off -Apply        # Minimize floats when returning to tiles
 .\komodesk.ps1 switch off -Apply         # Keep pinned floats visible after Alt+Tab
 .\komodesk.ps1 switch on -Apply
 .\komodesk.ps1 undo layout -Apply
@@ -61,7 +61,7 @@ Alt+Tab scrolls an offscreen column into view. Activating an existing tiled or f
 
 ## Floating windows and Scratchpad
 
-Automatic pinning is off by default (`float_always_on_top: false`). Moving focus to another window by mouse, shortcut or Alt+Tab minimizes the previous workspace float or parks the previous Scratchpad member. Restore a float from its dimmed icon on its home workspace. Press left Win to recall Scratchpad. Owned dialogs and canceled workspace gestures leave the source in place.
+Automatic pinning is off by default (`float_always_on_top: false`). Windows manages the order of overlapping floats. Switching between them or opening a popup leaves the main window visible. When a tile takes the foreground, regular floats on the workspace minimize together and Scratchpad hides. Click a dimmed icon to restore a float on its home workspace or press left Win to recall Scratchpad.
 
 WeChat and LX Music main windows join Scratchpad on launch and stay visible. Rules do not start apps.
 

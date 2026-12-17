@@ -47,7 +47,7 @@ cd tiledrift-desktop
 .\komodesk.ps1 pad add Example.exe -Apply
 .\komodesk.ps1 pad remove Example.exe -Apply
 .\komodesk.ps1 topmost on -Apply          # 实验性浮窗置顶
-.\komodesk.ps1 topmost off -Apply         # 恢复默认的失焦收起
+.\komodesk.ps1 topmost off -Apply         # 恢复默认的切回平铺时收起
 .\komodesk.ps1 switch off -Apply          # 仅在置顶模式下关闭 Alt+Tab 收起
 .\komodesk.ps1 switch on -Apply
 .\komodesk.ps1 undo layout -Apply
@@ -71,7 +71,7 @@ cd tiledrift-desktop
 
 从通知激活已有的平铺窗口或普通浮窗时，会切回它所属的工作区。最小化过的窗口也会按原来的位置恢复。后台刷新不会主动切区。归属按窗口判断，同一个程序的不同窗口可以分属不同工作区。
 
-默认关闭自动置顶（`float_always_on_top: false`）。用鼠标、快捷键或 Alt+Tab 把焦点交给另一扇窗口时，刚才的普通浮窗会最小化，灰色图标留在原工作区。刚才的 Scratchpad 成员会收起，单按左 Win 即可召回。打开主窗口所属的对话框、取消选择或取消切区不会触发收起。
+默认关闭自动置顶（`float_always_on_top: false`）。普通浮窗可以同时显示，前后顺序由 Windows 管理。切换浮窗或打开侧栏、弹窗时，主窗口保持显示。只有平铺窗口成为前台时，当前工作区的普通浮窗才会一起最小化，Scratchpad 也会收起。点击原工作区的灰色图标还原普通浮窗，单按左 Win 召回 Scratchpad。
 
 开启实验选项后，当前工作区内的浮窗和可见的 Scratchpad 成员保持在平铺层之上。全屏、最大化和 Monocle 优先。关闭选项后只撤销 Komorebi 加上的置顶，保留应用本身的置顶。对于能识别的独立自绘安装窗，Komorebi 尝试让挡住它的受管窗口排到它后面。
 

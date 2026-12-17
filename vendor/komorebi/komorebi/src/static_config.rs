@@ -638,7 +638,7 @@ pub struct StaticConfig {
     /// Minimize source floats and park visible Scratchpad members when Alt+Tab returns to tiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_floats_on_alt_tab: Option<bool>,
-    /// Experimental: pin workspace floats and Scratchpad instead of dismissing on focus loss.
+    /// Experimental: pin floats and Scratchpad above tiles when a tile takes focus.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub float_always_on_top: Option<bool>,
     /// Identify applications which should be managed as floating windows

@@ -72,7 +72,7 @@ Drag outward to widen and inward to narrow, whether you grab a border or use Lef
 
 Icons stay in the order you added them. Only the newly shown icon bounces. Scratchpad checks that the incoming window is visible before hiding the previous one. It skips unavailable members. Scratchpad temporarily disables Windows transitions for the window being shown or hidden. Apps may still draw their own animations.
 
-WeChat and LX Music join Scratchpad on launch. Moving focus to another window minimizes the previous float or hides the previous Scratchpad member. [Always-on-top mode](docs/guide.md#floating-windows-and-scratchpad) is experimental and off by default.
+WeChat and LX Music join Scratchpad on launch. Multiple floats can stay visible together. Returning to a tile minimizes the workspace’s regular floats together and hides Scratchpad. [Always-on-top mode](docs/guide.md#floating-windows-and-scratchpad) is experimental and off by default.
 
 ## Customize
 

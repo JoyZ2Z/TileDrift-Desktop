@@ -15,7 +15,7 @@ komodesk doctor | paths                 Check local files or show their location
 komodesk keys [Alt+Q [Alt+B]]           Show or rebind a whkd chord
 komodesk motion [pill|hover|press [ms]] YASB timing (0..1000 ms)
 komodesk layout [alpha|gap|margin [n]]  Opacity (0..255) or padding (0..100)
-komodesk topmost [on|off]               Pin floats (experimental) or minimize on blur (default)
+komodesk topmost [on|off]               Pin floats (experimental) or minimize on return to tiles (default)
 komodesk switch [on|off]                In pinned mode, hide floats on Alt+Tab to a tile
 komodesk pad [add|remove app.exe]       Automatic Scratchpad rules
 komodesk undo keys|layout|pad|pill|hover|press
