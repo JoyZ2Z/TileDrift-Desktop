@@ -133,7 +133,7 @@ impl Drop for InitialPlacement {
     }
 }
 
-// Keep the write-only DWM override local to one synchronous operation.
+// Scope the write-only DWM override to the operation or native switcher session.
 // Never enable animations on a different window if the app exits in the call.
 #[must_use]
 pub(crate) struct DwmTransitionPause {
@@ -148,6 +148,10 @@ impl DwmTransitionPause {
             return None;
         }
         Some(Self { window, owner })
+    }
+
+    pub(crate) fn for_switcher(hwnd: isize) -> Option<Self> {
+        Self::begin(Window::from(hwnd))
     }
 
     pub(crate) fn for_scratchpad(hwnd: isize) -> Option<Self> {

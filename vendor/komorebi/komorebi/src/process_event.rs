@@ -29,7 +29,7 @@ use crate::stackbar_manager;
 use crate::state::State;
 use crate::transparency_manager;
 use crate::window::should_act;
-use crate::window::{InitialPlacement, RuleDebug};
+use crate::window::{DwmTransitionPause, InitialPlacement, RuleDebug};
 use crate::window_manager::WindowManager;
 use crate::window_manager_event::WindowManagerEvent;
 use crate::windows_api::WindowsApi;
@@ -215,6 +215,14 @@ mod destroy_focus_tests {
     }
 }
 
+// Explorer can restore the selection before sending its foreground event.
+// Arm only minimized floats from the current workspace while Alt+Tab is open.
+fn switcher_floats(ws: &Workspace) -> impl Iterator<Item = isize> + '_ {
+    ws.minimized_origins.iter().filter_map(|(&h, origin)| {
+        (*origin == MinimizedOrigin::Floating).then_some(h)
+    })
+}
+
 #[tracing::instrument]
 pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
     crate::workspace_pan::register(&wm);
@@ -243,11 +251,19 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
     std::thread::spawn(move || {
         tracing::info!("listening");
         let mut pending: Option<ForegroundRetry> = None;
+        let mut pauses = Vec::new();
+        let mut expiry = crossbeam_channel::never();
         loop {
             let timer = pending
                 .as_ref()
                 .map_or_else(crossbeam_channel::never, |retry| retry.timer.clone());
             let (event, retry_workspace) = crossbeam_channel::select_biased! {
+                recv(expiry) -> _ => {
+                    // A cancelled shell switcher can omit the end notification.
+                    pauses.clear();
+                    expiry = crossbeam_channel::never();
+                    continue;
+                }
                 recv(timer) -> _ => {
                     let Some(retry) = pending.take() else { continue };
                     (retry.event, Some((retry.workspace, retry.home)))
@@ -308,7 +324,23 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
                     });
             }
 
-            if let Err(error) = guard.process_event(event) {
+            let was_switching = guard.switcher_active;
+            let result = guard.process_event(event);
+            if guard.switcher_active && !was_switching && !guard.is_paused {
+                pauses.clear();
+                if let Ok(ws) = guard.focused_workspace() {
+                    pauses.extend(switcher_floats(ws)
+                        .filter(|&h| WindowsApi::is_iconic(h))
+                        .filter_map(DwmTransitionPause::for_switcher));
+                }
+                if !pauses.is_empty() {
+                    expiry = crossbeam_channel::after(Duration::from_secs(10));
+                }
+            } else if !pauses.is_empty() && (!guard.switcher_active || guard.is_paused || result.is_err()) {
+                pauses.clear();
+                expiry = crossbeam_channel::never();
+            }
+            if let Err(error) = result {
                 if cfg!(debug_assertions) {
                     tracing::error!("{:?}", error)
                 } else {
@@ -1977,6 +2009,18 @@ impl WindowManager {
 
 #[cfg(test)]
 mod switcher_workspace_tests {
+    #[test]
+    fn switcher_arms_only_minimized_floats_on_this_workspace() {
+        let mut ws = super::Workspace::default();
+        ws.minimized_origins.insert(10, super::MinimizedOrigin::Floating);
+        ws.minimized_origins.insert(11, super::MinimizedOrigin::Tiling(0));
+        ws.floating_windows_mut().push_back(super::Window::from(12));
+        assert_eq!(super::switcher_floats(&ws).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(super::switcher_floats(&super::Workspace::default()).count(), 0);
+        ws.minimized_origins.remove(&10);
+        assert_eq!(super::switcher_floats(&ws).count(), 0);
+    }
+
     use super::confirmed_switch_selection;
     use super::offscreen_scrolling_focus_event;
     use super::reveal_current_scrolling_selection;
