@@ -20,7 +20,9 @@
         "kind": "Class",
         "id": "Vst3PlugWindow",
         "matching_strategy": "Legacy"
-      },
+      }
+    ],
+    "floating": [
       [
         {
           "kind": "Class",
@@ -45,7 +47,7 @@
     ]
   },
   "Adobe Photoshop": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "PSDialogBox",
@@ -263,7 +265,7 @@
     ]
   },
   "Balabolka": {
-    "ignore": [
+    "floating": [
       [
         {
           "kind": "Exe",
@@ -417,7 +419,7 @@
     ]
   },
   "CLion": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -515,7 +517,9 @@
         "kind": "Class",
         "id": "TApplication",
         "matching_strategy": "Legacy"
-      },
+      }
+    ],
+    "floating": [
       {
         "kind": "Class",
         "id": "TWizardForm",
@@ -782,7 +786,7 @@
     ]
   },
   "Fork": {
-    "ignore": [
+    "floating": [
       [
         {
           "kind": "Exe",
@@ -927,7 +931,7 @@
     ]
   },
   "GoLand": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -996,7 +1000,9 @@
           "id": "googleearth.exe",
           "matching_strategy": "Equals"
         }
-      ],
+      ]
+    ],
+    "floating": [
       [
         {
           "kind": "Class",
@@ -1184,7 +1190,7 @@
     ]
   },
   "IntelliJ IDEA": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -1225,7 +1231,7 @@
     ]
   },
   "JetBrains Client": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -1327,7 +1333,7 @@
     ]
   },
   "LibreCAD": {
-    "ignore": [
+    "floating": [
       [
         {
           "kind": "Title",
@@ -1493,15 +1499,6 @@
         "kind": "Exe",
         "id": "MicMute.exe",
         "matching_strategy": "Equals"
-      }
-    ]
-  },
-  "Microsoft Active Accessibility": {
-    "ignore": [
-      {
-        "kind": "Class",
-        "id": "#32770",
-        "matching_strategy": "Legacy"
       }
     ]
   },
@@ -1729,11 +1726,6 @@
     "ignore": [
       {
         "kind": "Class",
-        "id": "MozillaDialogClass",
-        "matching_strategy": "Equals"
-      },
-      {
-        "kind": "Class",
         "id": "MozillaTaskbarPreviewClass",
         "matching_strategy": "Legacy"
       },
@@ -1749,6 +1741,13 @@
           "matching_strategy": "Equals"
         }
       ]
+    ],
+    "floating": [
+      {
+        "kind": "Class",
+        "id": "MozillaDialogClass",
+        "matching_strategy": "Equals"
+      }
     ],
     "tray_and_multi_window": [
       {
@@ -1942,7 +1941,7 @@
     ]
   },
   "PhpStorm": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -2103,7 +2102,7 @@
     ]
   },
   "PyCharm": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -2232,14 +2231,16 @@
   "Rider": {
     "ignore": [
       {
-        "kind": "Class",
-        "id": "SunAwtDialog",
-        "matching_strategy": "Equals"
-      },
-      {
         "kind": "Title",
         "id": "PopupMessageWindow",
         "matching_strategy": "Legacy"
+      }
+    ],
+    "floating": [
+      {
+        "kind": "Class",
+        "id": "SunAwtDialog",
+        "matching_strategy": "Equals"
       }
     ],
     "tray_and_multi_window": [
@@ -2276,7 +2277,7 @@
     ]
   },
   "RustRover": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -2365,7 +2366,9 @@
         "kind": "Class",
         "id": "obj_App",
         "matching_strategy": "Legacy"
-      },
+      }
+    ],
+    "floating": [
       {
         "kind": "Class",
         "id": "obj_Form",
@@ -2415,7 +2418,7 @@
         "matching_strategy": "Equals"
       }
     ],
-    "ignore": [
+    "floating": [
       [
         {
           "kind": "Exe",
@@ -2427,9 +2430,7 @@
           "id": "Steam",
           "matching_strategy": "DoesNotEqual"
         }
-      ]
-    ],
-    "floating": [
+      ],
       [
         {
           "kind": "Exe",
@@ -2577,11 +2578,6 @@
     "ignore": [
       {
         "kind": "Class",
-        "id": "TDLG2FILEACTIONMIN",
-        "matching_strategy": "Equals"
-      },
-      {
-        "kind": "Class",
         "id": "TFindFile",
         "matching_strategy": "Equals"
       },
@@ -2592,17 +2588,24 @@
       },
       {
         "kind": "Class",
-        "id": "TCHANGETREEDLG",
-        "matching_strategy": "Equals"
-      },
-      {
-        "kind": "Class",
         "id": "TCONNECT",
         "matching_strategy": "Equals"
       },
       {
         "kind": "Class",
         "id": "TSEARCHTEXT",
+        "matching_strategy": "Equals"
+      }
+    ],
+    "floating": [
+      {
+        "kind": "Class",
+        "id": "TDLG2FILEACTIONMIN",
+        "matching_strategy": "Equals"
+      },
+      {
+        "kind": "Class",
+        "id": "TCHANGETREEDLG",
         "matching_strategy": "Equals"
       }
     ]
@@ -3008,7 +3011,7 @@
     ]
   },
   "WebStorm": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Class",
         "id": "SunAwtDialog",
@@ -3137,7 +3140,7 @@
     ]
   },
   "Windows Installer": {
-    "ignore": [
+    "floating": [
       {
         "kind": "Exe",
         "id": "msiexec.exe",
@@ -3244,11 +3247,6 @@
     "ignore": [
       {
         "kind": "Class",
-        "id": "MozillaDialogClass",
-        "matching_strategy": "Equals"
-      },
-      {
-        "kind": "Class",
         "id": "MozillaTaskbarPreviewClass",
         "matching_strategy": "Legacy"
       },
@@ -3264,6 +3262,13 @@
           "matching_strategy": "Equals"
         }
       ]
+    ],
+    "floating": [
+      {
+        "kind": "Class",
+        "id": "MozillaDialogClass",
+        "matching_strategy": "Equals"
+      }
     ],
     "tray_and_multi_window": [
       {

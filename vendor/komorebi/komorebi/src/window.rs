@@ -1049,6 +1049,7 @@ impl Window {
         debug.has_title = !title.trim().is_empty();
         if !debug.has_title
             && !matches!((self.style(), self.ex_style()), (Ok(s), Ok(ex)) if main_window_hint(s, ex))
+            && !self.class().is_ok_and(|class| class == "#32770")
         {
             return Ok(false);
         }
@@ -1122,6 +1123,8 @@ pub struct RuleDebug {
     pub matches_managed_override: Option<MatchingRule>,
     pub matches_layered_whitelist: Option<MatchingRule>,
     pub matches_floating_applications: Option<MatchingRule>,
+    #[serde(skip)]
+    pub(crate) workspace_popup: bool,
     pub matches_wsl2_gui: Option<String>,
     pub matches_no_titlebar: Option<MatchingRule>,
 }
@@ -1129,11 +1132,36 @@ pub struct RuleDebug {
 impl RuleDebug {
     // Use the same decision for windows enumerated at startup and live Show.
     pub(crate) fn prefers_float(&self) -> bool {
-        self.matches_floating_applications.is_some()
+        self.workspace_popup
+            || self.matches_floating_applications.is_some()
             || (self.matches_managed_override.is_none()
                 && self
                     .window_style
                     .is_some_and(|s| !s.contains(WindowStyle::THICKFRAME)))
+    }
+
+    // A rule for the application's non-main titles/classes is a secondary
+    // window hint. A blanket "float this exe" rule is not.
+    pub(crate) fn secondary(&self) -> bool {
+        if self.workspace_popup {
+            return true;
+        }
+        let Some(MatchingRule::Composite(rules)) = &self.matches_floating_applications else {
+            return false;
+        };
+        rules.iter().any(|r| {
+            matches!(r.kind, ApplicationIdentifier::Exe | ApplicationIdentifier::Class)
+                && matches!(r.matching_strategy, Some(MatchingStrategy::Equals))
+        }) && rules.iter().any(|r| {
+            matches!(r.kind, ApplicationIdentifier::Title | ApplicationIdentifier::Class)
+                && matches!(
+                    r.matching_strategy,
+                    Some(MatchingStrategy::DoesNotEqual
+                        | MatchingStrategy::DoesNotContain
+                        | MatchingStrategy::DoesNotStartWith
+                        | MatchingStrategy::DoesNotEndWith)
+                )
+        })
     }
 
     // Scratchpad remembers applications, not every transient surface that can
@@ -1149,6 +1177,38 @@ fn main_window_hint(s: WindowStyle, ex: ExtendedWindowStyle) -> bool {
         || s.intersects(
             WindowStyle::THICKFRAME | WindowStyle::MINIMIZEBOX | WindowStyle::MAXIMIZEBOX,
         )
+}
+
+// A dialog can outlive a workspace switch even if it is absent from Alt+Tab.
+// WS_POPUP by itself is also common on ordinary borderless main windows.
+fn application_popup(
+    s: WindowStyle,
+    ex: ExtendedWindowStyle,
+    exe: &str,
+    class: &str,
+    title: &str,
+    owned: bool,
+) -> bool {
+    use ExtendedWindowStyle as Ex;
+    use WindowStyle as Style;
+    if s.contains(Style::CHILD)
+        || ex.intersects(Ex::NOACTIVATE | Ex::TOOLWINDOW | Ex::TRANSPARENT)
+        || matches!(class, "tooltips_class32" | "SysShadow" | "IME" | "MSCTFIME UI")
+        || !crate::native_fullscreen::is_app_surface_candidate(exe, class)
+    {
+        return false;
+    }
+    let titled = !title.trim().is_empty();
+    if crate::windows_api::float_layer::dialog_surface(s, ex, class) {
+        return titled || class == "#32770";
+    }
+    if owned {
+        return titled && (s.contains(Style::CAPTION) || s.contains(Style::POPUP));
+    }
+    titled
+        && s.contains(Style::POPUP)
+        && !main_window_hint(s, ex)
+        && !ex.contains(Ex::TOPMOST)
 }
 
 // A task-switchable application need not use the system frame. Reject helper
@@ -1331,6 +1391,76 @@ mod app_frame_tests {
     }
 
     #[test]
+    fn steam_companions_float_but_the_library_and_notifications_stay_distinct() {
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../templates/komorebi/applications.json"
+        )).unwrap();
+        let rules: Vec<super::MatchingRule> =
+            serde_json::from_value(config["Steam"]["floating"].clone()).unwrap();
+        let ignore: Vec<super::MatchingRule> =
+            serde_json::from_value(config["Steam Beta"]["ignore"].clone()).unwrap();
+        let matches = |title: &str, rules: &[super::MatchingRule]| {
+            super::should_act(title, "steamwebhelper.exe", "SDL_app", "", rules, &Default::default())
+        };
+        assert!(config["Steam"].get("ignore").is_none());
+        for app in config.as_object().unwrap().values() {
+            if let Some(ignore) = app.get("ignore") {
+                let rules: Vec<super::MatchingRule> = serde_json::from_value(ignore.clone()).unwrap();
+                assert!(super::should_act("Open", "Unknown.exe", "#32770", "", &rules, &Default::default()).is_none());
+            }
+        }
+        assert!(matches("notificationtoasts_1", &ignore).is_some());
+        for (title, style, secondary) in [
+            ("Steam", 0x94cf0000, false),
+            ("Friends", 0x96cf0000, true),
+            ("聊天窗口", 0x96cf0000, true),
+        ] {
+            let s = Style::from_bits_truncate(style);
+            let ex = Ex::from_bits_truncate(0x40100);
+            assert!(app_frame(s, ex, "steamwebhelper.exe", "SDL_app", true, false));
+            let info = RuleDebug {
+                window_style: Some(s),
+                extended_window_style: Some(ex),
+                matches_floating_applications: matches(title, &rules),
+                ..Default::default()
+            };
+            assert_eq!(info.prefers_float(), secondary);
+            assert_eq!(info.secondary(), secondary);
+        }
+    }
+
+    #[test]
+    fn owned_dialogs_are_not_menus_or_click_through_surfaces() {
+        let s = Style::VISIBLE | Style::POPUP | Style::CAPTION;
+        let accepts = |s, ex, class| super::application_popup(s, ex, "App.exe", class, "Open", true);
+        assert!(accepts(s, Ex::DLGMODALFRAME, "#32770"));
+        assert!(accepts(s | Style::THICKFRAME, Ex::WINDOWEDGE, "Dialog"));
+        for ex in [Ex::NOACTIVATE, Ex::TOOLWINDOW, Ex::TRANSPARENT] {
+            assert!(!accepts(s, ex, "#32770"));
+        }
+        for class in ["#32768", "tooltips_class32", "IME", "Shell_TrayWnd"] {
+            assert!(!accepts(s, Ex::empty(), class));
+        }
+        assert!(!accepts(s | Style::CHILD, Ex::empty(), "Dialog"));
+    }
+
+    #[test]
+    fn unknown_apps_get_workspace_dialogs_without_a_rule_or_an_owner() {
+        let popup = Style::VISIBLE | Style::POPUP;
+        let accepts = |s, ex, class, owner| {
+            super::application_popup(s, ex, "Unknown.exe", class, "Document", owner)
+        };
+        assert!(accepts(popup, Ex::DLGMODALFRAME, "#32770", false));
+        assert!(accepts(popup | Style::CAPTION, Ex::WINDOWEDGE, "Wizard", false));
+        assert!(accepts(popup, Ex::empty(), "Frameless", false));
+        assert!(accepts(popup | Style::THICKFRAME, Ex::empty(), "Frameless", true));
+        assert!(!accepts(popup | Style::THICKFRAME, Ex::APPWINDOW, "Editor", false));
+        assert!(!accepts(popup, Ex::TOPMOST, "Overlay", false));
+        assert!(!accepts(popup, Ex::NOACTIVATE, "Toast", false));
+        assert!(!accepts(Style::OVERLAPPEDWINDOW, Ex::WINDOWEDGE, "Editor", false));
+    }
+
+    #[test]
     fn fixed_size_apps_float_without_becoming_scratchpad_candidates() {
         let mut info = RuleDebug {
             window_style: Some(Style::VISIBLE | Style::POPUP),
@@ -1443,6 +1573,16 @@ fn window_is_eligible(
 
     if should_ignore && !managed_override {
         return false;
+    }
+
+    if !managed_override
+        && (style.contains(WindowStyle::VISIBLE) || debug.allow_cloaked)
+        && application_popup(
+            *style, *ex_style, exe_name, class, title, WindowsApi::has_owner(hwnd),
+        )
+    {
+        debug.workspace_popup = true;
+        return true;
     }
 
     // A wizard with a caption and WINDOWEDGE can otherwise enter the tiling

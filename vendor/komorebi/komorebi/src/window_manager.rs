@@ -104,6 +104,57 @@ fn startup_additions(
         .collect()
 }
 
+// Never infer ownership from an executable name. Some apps create independent
+// top-level HWNDs for secondary windows; only use their PID if the managed
+// windows of that process identify exactly one workspace on this monitor.
+fn popup_home(
+    monitor: &Monitor,
+    owner: Option<isize>,
+    pid: u32,
+    pid_of: impl Fn(Window) -> u32,
+) -> Option<usize> {
+    if let Some(hwnd) = owner {
+        return monitor.workspaces().iter().position(|ws| {
+            ws.contains_window(hwnd) || ws.minimized_origins.contains_key(&hwnd)
+        });
+    }
+    if pid == 0 {
+        return None;
+    }
+    let mut matches = monitor.workspaces().iter().enumerate().filter(|(_, ws)| {
+        ws.containers()
+            .iter()
+            .chain(ws.monocle_container.iter())
+            .flat_map(|c| c.windows())
+            .chain(ws.maximized_window.iter())
+            .chain(ws.floating_windows().iter())
+            .copied()
+            .chain(ws.minimized_origins.keys().copied().map(Window::from))
+            .any(|w| pid_of(w) == pid)
+    });
+    let (idx, _) = matches.next()?;
+    matches.next().is_none().then_some(idx)
+}
+
+// Only called for new secondary windows. Walk through untracked intermediate
+// owners, but do not fall back to a different process when an owner exists.
+pub(crate) fn popup_workspace(monitor: &Monitor, window: Window) -> Option<usize> {
+    if let Some(owner) = WindowsApi::owner(window.hwnd) {
+        return std::iter::successors(Some(owner), |&h| WindowsApi::owner(h))
+            .take(8)
+            .find_map(|h| popup_home(monitor, Some(h), 0, Window::process_id));
+    }
+    popup_home(monitor, None, window.process_id(), Window::process_id)
+}
+
+// Startup enumeration and a live Show can both report the same HWND.
+pub(crate) fn attach_popup(monitor: &mut Monitor, home: usize, window: Window) {
+    let floats = monitor.workspaces_mut()[home].floating_windows_mut();
+    if !floats.iter().any(|w| w.hwnd == window.hwnd) {
+        floats.push_back(window);
+    }
+}
+
 #[derive(Debug)]
 pub struct WindowManager {
     pub monitors: Ring<Monitor>,
@@ -326,6 +377,22 @@ impl WindowManager {
                             }
                         }
                     }
+                    // Route only additions. Saved placements (including manually
+                    // moved popups) always take precedence over these hints.
+                    let mut new_windows = new_windows;
+                    new_windows.retain(|&(window, floating)| {
+                        let mut info = crate::window::RuleDebug::default();
+                        if floating
+                            && window.should_manage(None, &mut info).unwrap_or(false)
+                            && info.secondary()
+                            && let Some(home) = popup_workspace(monitor, window)
+                            && home != focused_workspace
+                        {
+                            attach_popup(monitor, home, window);
+                            return false;
+                        }
+                        true
+                    });
                     if let Some(workspace) = monitor.workspaces_mut().get_mut(focused_workspace) {
                         let selected = workspace.focused_container().map(|c| c.id.clone());
                         for (window, floating) in new_windows {
@@ -4301,6 +4368,51 @@ mod tests {
                 socket_path: Some(socket_path),
             },
         )
+    }
+
+    #[test]
+    fn popup_home_prefers_an_owner_and_never_guesses_between_workspaces() {
+        let mut monitor = monitor::new(
+            1, Rect::default(), Rect::default(), "Test".into(), "Device".into(), "Id".into(), None,
+        );
+        monitor.ensure_workspace_count(3);
+        monitor.workspaces_mut()[0].floating_windows_mut().push_back(Window::from(-1));
+        let mut tile = Container::default();
+        tile.add_window(Window::from(-2));
+        tile.add_window(Window::from(-3));
+        monitor.workspaces_mut()[1].containers_mut().push_back(tile);
+        let by_pid = |m: &Monitor| popup_home(m, None, 42, |w| if w.hwnd == -1 { 7 } else { 42 });
+        assert_eq!(by_pid(&monitor), Some(1));
+        assert_eq!(popup_home(&monitor, Some(-1), 42, |_| 42), Some(0));
+        assert_eq!(popup_home(&monitor, Some(-9), 42, |_| 42), None);
+        assert_eq!(popup_home(&monitor, None, 0, |_| 0), None);
+        assert_eq!(popup_home(&monitor, None, 42, |_| 7), None);
+        monitor.workspaces_mut()[2].maximized_window = Some(Window::from(-4));
+        assert_eq!(by_pid(&monitor), None);
+        assert_eq!(popup_home(&monitor, Some(-3), 42, |_| 42), Some(1));
+    }
+
+    #[test]
+    fn background_popup_reopens_without_duplicates_or_focus_changes() {
+        let mut monitor = monitor::new(
+            1, Rect::default(), Rect::default(), "Test".into(), "Device".into(), "Id".into(), None,
+        );
+        monitor.ensure_workspace_count(2);
+        let ws = &mut monitor.workspaces_mut()[1];
+        ws.minimized_origins.insert(-1, crate::workspace::MinimizedOrigin::Floating);
+        let popup = Window::from(-2);
+        for _ in 0..3 {
+            let home = popup_home(&monitor, None, 9, |_| 9).unwrap();
+            assert_eq!(home, 1);
+            attach_popup(&mut monitor, home, popup);
+            attach_popup(&mut monitor, home, popup);
+            assert_eq!(monitor.focused_workspace_idx(), 0);
+            assert_eq!(monitor.workspaces()[1].floating_windows().len(), 1);
+            assert_eq!(popup_home(&monitor, Some(-2), 0, |_| 0), Some(1));
+            assert!(!monitor.workspaces()[0].contains_window(-2));
+            monitor.workspaces_mut()[1].remove_window(-2).unwrap();
+            assert!(!monitor.workspaces()[1].contains_window(-2));
+        }
     }
 
     #[test]

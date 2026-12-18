@@ -1046,7 +1046,7 @@ impl WindowManager {
             && rule_debug.should_manage
             && event.window().is_visible()
             && !event.window().is_miminized()
-            && !WindowsApi::has_owner(hwnd)
+            && (rule_debug.workspace_popup || !WindowsApi::has_owner(hwnd))
         {
             event = WindowManagerEvent::Show(WinEvent::ObjectShow, event.window());
         }
@@ -1179,7 +1179,8 @@ impl WindowManager {
                     .is_some();
 
                     if !window.is_window()
-                        || (should_act && !programmatically_hidden_hwnds.contains(&window.hwnd))
+                        || ((should_act || (rule_debug.secondary() && !window.is_visible()))
+                            && !programmatically_hidden_hwnds.contains(&window.hwnd))
                     {
                         hide = true;
                     }
@@ -1348,6 +1349,34 @@ impl WindowManager {
                         }
                     }
 
+                    // A newly shown companion belongs with its owner. A background
+                    // Show alone must never navigate away from the current desk.
+                    if proceed
+                        && rule_debug.secondary()
+                        && matches!(event, WindowManagerEvent::Show(..) | WindowManagerEvent::Uncloak(..))
+                        && !window.is_miminized()
+                        && !self.scratchpad.contains(hwnd)
+                        && self.minimized_window_origin(hwnd).is_none()
+                        && let Some(home) = crate::window_manager::popup_workspace(
+                            &self.monitors()[focused_monitor_idx], window,
+                        )
+                        && home != focused_workspace_idx
+                    {
+                        crate::window_manager::attach_popup(
+                            &mut self.monitors_mut()[focused_monitor_idx], home, window,
+                        );
+                        if !self.switcher_active && WindowsApi::foreground_window().ok() == Some(hwnd) {
+                            self.perform_reconciliation(
+                                window,
+                                (focused_monitor_idx, home),
+                                SelectionSource::Application,
+                            )?;
+                        } else {
+                            window.hide();
+                        }
+                        proceed = false;
+                    }
+
                     if proceed
                         && (!window.is_miminized()
                             || matches!(event, WindowManagerEvent::Manage(_)))
@@ -1411,8 +1440,10 @@ impl WindowManager {
                                     };
                                     // Center floating windows according to the proper placement if not
                                     // on a floating workspace
-                                    let center_spawned_floats =
-                                        !fullscreen && placement.should_center() && workspace.tile;
+                                    let center_spawned_floats = !fullscreen
+                                        && !rule_debug.secondary()
+                                        && placement.should_center()
+                                        && workspace.tile;
                                     let position = workspace.floating_windows().len();
                                     workspace.floating_windows_mut().push_back(window);
                                     if presentation || automatic.is_some() {

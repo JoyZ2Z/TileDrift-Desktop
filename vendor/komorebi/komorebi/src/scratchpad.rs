@@ -118,6 +118,7 @@ fn main_surface(info: &RuleDebug) -> bool {
         return false;
     };
     info.should_manage
+        && !info.secondary()
         && (info.main_window_hint() || info.matches_managed_override.is_some())
         && !style.contains(Style::CHILD)
         && !ex.intersects(Ex::TOOLWINDOW | Ex::NOACTIVATE | Ex::DLGMODALFRAME)

@@ -918,9 +918,16 @@ impl WindowsApi {
         Self::show_window(hwnd, SW_MINIMIZE);
     }
 
-    pub(crate) fn has_owner(hwnd: isize) -> bool {
+    pub(crate) fn owner(hwnd: isize) -> Option<isize> {
         use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
-        unsafe { GetWindow(HWND(as_ptr!(hwnd)), GW_OWNER) }.is_ok_and(|h| !h.0.is_null())
+        unsafe { GetWindow(HWND(as_ptr!(hwnd)), GW_OWNER) }
+            .ok()
+            .map(|h| h.0 as isize)
+            .filter(|&h| h != 0)
+    }
+
+    pub(crate) fn has_owner(hwnd: isize) -> bool {
+        Self::owner(hwnd).is_some()
     }
 
     pub(crate) fn alt_is_down() -> bool {
